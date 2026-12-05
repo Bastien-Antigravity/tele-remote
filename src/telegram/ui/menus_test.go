@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/Bastien-Antigravity/tele-remote/src/models"
-	"github.com/Bastien-Antigravity/tele-remote/src/telegram/core"
+	tele_bot "github.com/Bastien-Antigravity/tele-remote/src/telegram/bot"
 
 	unilog_ifaces "github.com/Bastien-Antigravity/universal-logger/src/interfaces"
 
@@ -33,7 +33,7 @@ func newMockTelegramServer() *mockTelegramServer {
 	ms := &mockTelegramServer{
 		URL: "http://mock.telegram.local",
 	}
-	core.SetTestRoundTripper(&mockRoundTripper{
+	tele_bot.SetTestRoundTripper(&mockRoundTripper{
 		fn: func(r *http.Request) (*http.Response, error) {
 			var respBody string
 			if strings.HasSuffix(r.URL.Path, "/getMe") {
@@ -53,7 +53,7 @@ func newMockTelegramServer() *mockTelegramServer {
 }
 
 func (ms *mockTelegramServer) Close() {
-	core.SetTestRoundTripper(nil)
+	tele_bot.SetTestRoundTripper(nil)
 }
 
 type MockLogger struct {
@@ -156,7 +156,7 @@ func TestBot_MenuRegistration(t *testing.T) {
 	defer ms.Close()
 
 	logger := &MockLogger{}
-	bot, err := core.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", logger)
+	bot, err := tele_bot.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", logger)
 	if err != nil {
 		t.Fatalf("Failed to init bot: %v", err)
 	}
@@ -193,7 +193,7 @@ func TestOnComponentConnected_MalformedJSONPreservesExistingMenu(t *testing.T) {
 	ms := newMockTelegramServer()
 	defer ms.Close()
 
-	bot, err := core.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
+	bot, err := tele_bot.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
 	if err != nil {
 		t.Fatalf("Failed to init bot: %v", err)
 	}
@@ -230,7 +230,7 @@ func TestOnDisconnect_StaleStreamDoesNotDeleteNewSession(t *testing.T) {
 	ms := newMockTelegramServer()
 	defer ms.Close()
 
-	bot, err := core.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
+	bot, err := tele_bot.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
 	if err != nil {
 		t.Fatalf("Failed to init bot: %v", err)
 	}
@@ -245,7 +245,7 @@ func TestOnDisconnect_StaleStreamDoesNotDeleteNewSession(t *testing.T) {
 	// 2. New stream reconnects for the same clientID before old stream disconnect fires
 	OnComponentConnected(bot, clientID, "ReconnectService", `[{"label": "V2", "cmd_type": 2}]`, newPub)
 
-	convKey := core.ConversationKey{ChatID: 12345678, UserID: 42}
+	convKey := models.ConversationKey{ChatID: 12345678, UserID: 42}
 	bot.Mu.Lock()
 	bot.UserStates[convKey] = clientID
 	bot.UserPaths[convKey] = []string{"Sub"}
@@ -294,7 +294,7 @@ func TestTwoStepConfirmation_EmergencyCommands(t *testing.T) {
 	ms := newMockTelegramServer()
 	defer ms.Close()
 
-	bot, err := core.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
+	bot, err := tele_bot.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
 	if err != nil {
 		t.Fatalf("Failed to init bot: %v", err)
 	}
@@ -361,7 +361,7 @@ func TestPendingInput_RoutesToOriginatingClientAndIsolatesUsers(t *testing.T) {
 	ms := newMockTelegramServer()
 	defer ms.Close()
 
-	bot, err := core.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
+	bot, err := tele_bot.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
 	if err != nil {
 		t.Fatalf("Failed to init bot: %v", err)
 	}
@@ -396,7 +396,7 @@ func TestPendingInput_RoutesToOriginatingClientAndIsolatesUsers(t *testing.T) {
 	}
 
 	// 3. Simulate User 1's UserStates changing to "client-B" before User 1 replies!
-	convKey1 := core.ConversationKey{ChatID: chatID, UserID: user1}
+	convKey1 := models.ConversationKey{ChatID: chatID, UserID: user1}
 	bot.Mu.Lock()
 	bot.UserStates[convKey1] = "client-B"
 	bot.Mu.Unlock()
@@ -429,7 +429,7 @@ func TestEmergencyBroadcast_PartialFailureReporting(t *testing.T) {
 	ms := newMockTelegramServer()
 	defer ms.Close()
 
-	bot, err := core.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
+	bot, err := tele_bot.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
 	if err != nil {
 		t.Fatalf("Failed to init bot: %v", err)
 	}
@@ -468,7 +468,7 @@ func TestOnComponentConnected_SameClientIDInvalidatesPendingInput(t *testing.T) 
 	ms := newMockTelegramServer()
 	defer ms.Close()
 
-	bot, err := core.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
+	bot, err := tele_bot.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
 	if err != nil {
 		t.Fatalf("Failed to init bot: %v", err)
 	}
@@ -480,7 +480,7 @@ func TestOnComponentConnected_SameClientIDInvalidatesPendingInput(t *testing.T) 
 
 	chatID := int64(12345678)
 	userID := int64(99)
-	convKey := core.ConversationKey{ChatID: chatID, UserID: userID}
+	convKey := models.ConversationKey{ChatID: chatID, UserID: userID}
 
 	if err := HandleDynamicText(bot, newFakeUIContext(chatID, userID, "📂 SameService")); err != nil {
 		t.Fatalf("Failed to enter SameService: %v", err)
@@ -519,7 +519,7 @@ func TestOnComponentConnected_RejectsOversizedAndDeepMenus(t *testing.T) {
 	ms := newMockTelegramServer()
 	defer ms.Close()
 
-	bot, err := core.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
+	bot, err := tele_bot.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
 	if err != nil {
 		t.Fatalf("Failed to init bot: %v", err)
 	}
@@ -567,7 +567,7 @@ func TestShowMainMenu_DeterministicAlphabeticalOrder(t *testing.T) {
 	ms := newMockTelegramServer()
 	defer ms.Close()
 
-	bot, err := core.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
+	bot, err := tele_bot.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
 	if err != nil {
 		t.Fatalf("Failed to init bot: %v", err)
 	}
@@ -603,7 +603,7 @@ func TestShowMainMenu_OpenMFEPriorityAndDuplicateOrderTolerance(t *testing.T) {
 	ms := newMockTelegramServer()
 	defer ms.Close()
 
-	bot, err := core.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
+	bot, err := tele_bot.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
 	if err != nil {
 		t.Fatalf("Failed to init bot: %v", err)
 	}
@@ -664,7 +664,7 @@ func TestMenu_RowAndButtonOrderingWithDuplicateTolerance(t *testing.T) {
 	ms := newMockTelegramServer()
 	defer ms.Close()
 
-	bot, err := core.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
+	bot, err := tele_bot.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
 	if err != nil {
 		t.Fatalf("Failed to init bot: %v", err)
 	}
@@ -756,7 +756,7 @@ func TestHandleDynamicText_StaleButtonAfterRestartRestoresMainMenu(t *testing.T)
 	defer ms.Close()
 
 	// Note: mock server returns bot ID = 1; include "1" in allowedUsers to verify self-ID filtering too.
-	bot, err := core.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{}, "1,87654321")
+	bot, err := tele_bot.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{}, "1,87654321")
 	if err != nil {
 		t.Fatalf("Failed to init bot: %v", err)
 	}

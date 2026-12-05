@@ -41,6 +41,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
@@ -172,7 +173,20 @@ func (s *GrpcSubscriber) StartListen(ctx context.Context, cbs tele_interfaces.Su
 		s.mu.Unlock()
 	}
 
-	opts := append([]grpc.ServerOption{grpc.Creds(creds)}, toolbox_wiretap.ServerOptions()...)
+	opts := append(
+		[]grpc.ServerOption{
+			grpc.Creds(creds),
+			grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+				MinTime:             10 * time.Second,
+				PermitWithoutStream: true,
+			}),
+			grpc.KeepaliveParams(keepalive.ServerParameters{
+				Time:    60 * time.Second,
+				Timeout: 20 * time.Second,
+			}),
+		},
+		toolbox_wiretap.ServerOptions()...,
+	)
 
 	srv := grpc.NewServer(opts...)
 	s.mu.Lock()

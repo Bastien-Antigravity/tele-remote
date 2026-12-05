@@ -1,21 +1,21 @@
-package main
+package contracts
 
-/*
-ESSENTIAL PROCESS:
-Builds the service's ExchangeContract metadata for publication to web-interface
-via microservice-toolbox/go/pkg/spec, reflecting both the gRPC bidirectional
-control stream and the Telegram Bot API gateway.
-
-DATA FLOW:
-1. Extracts protobuf service operations from embedded TeleRemoteProtoSchema.
-2. Falls back to static Connect BIDI_STREAM metadata if schema parsing yields empty.
-3. Returns ExchangeContract entries for grpc-bidi-stream and telegram-bot-api.
-
-KEY PARAMETERS:
-- grpcAddr: Configured gRPC listen address displayed in contract metadata.
-- botURL: Configured Telegram Bot API endpoint URL.
-- bindPort: TCP port bound by the gRPC subscriber listener.
-*/
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Builds the service's ExchangeContract metadata for publication to web-interface
+// via microservice-toolbox/go/pkg/spec, reflecting both the gRPC bidirectional
+// control stream and the Telegram Bot API gateway.
+//
+// DATA FLOW:
+// 1. Extracts protobuf service operations from embedded TeleRemoteProtoSchema.
+// 2. Falls back to static Connect BIDI_STREAM metadata if schema parsing yields empty.
+// 3. Returns ExchangeContract entries for grpc-bidi-stream and telegram-bot-api.
+//
+// KEY PARAMETERS:
+// - grpcAddr: Configured gRPC listen address displayed in contract metadata.
+// - botURL: Configured Telegram Bot API endpoint URL.
+// - bindPort: TCP port bound by the gRPC subscriber listener.
+// =============================================================================
 
 import (
 	"strings"
@@ -27,7 +27,8 @@ import (
 
 // -----------------------------------------------------------------------------
 
-func buildTeleRemoteContracts(grpcAddr, botURL string, bindPort int) []toolbox_spec.ExchangeContract {
+// BuildExchangeContracts constructs Tele-Remote's live gRPC stream and Telegram gateway contracts.
+func BuildExchangeContracts(grpcAddr, botURL string, bindPort int) []toolbox_spec.ExchangeContract {
 	grpcOps := toolbox_spec.ExtractProtoTextOperations(grpc_control.TeleRemoteProtoSchema)
 	if len(grpcOps) == 0 {
 		grpcOps = []toolbox_spec.ContractOperation{
@@ -78,7 +79,7 @@ func buildTeleRemoteContracts(grpcAddr, botURL string, bindPort int) []toolbox_s
 			Framing:   "Telegram Bot API updates (/start, inline Reply & Callback menus)",
 			Auth:      "Decrypted bot token + chat_id via AppConfig.DecryptSecret",
 			Summary:   "Polls Telegram Bot API updates and dispatches user button callbacks and input prompts back into connected gRPC subscriber streams.",
-			Source:    "tele-remote/src/telegram/routes/routes.go + ui/menus.go",
+			Source:    "tele-remote/src/telegram/routes/routes.go + src/telegram/ui/",
 			Peers: []toolbox_spec.ContractPeer{
 				{Service: "Telegram Bot API", Role: "external_gateway", Description: "Operator chat interface executing microservice actions"},
 			},

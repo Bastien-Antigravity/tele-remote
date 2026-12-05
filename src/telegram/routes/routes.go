@@ -12,7 +12,7 @@ DATA FLOW:
 4. Dynamic reply-keyboard text and confirmation responses are routed through ui.HandleDynamicText.
 
 KEY PARAMETERS:
-- bot: Initialized core.Bot instance holding state maps and Telebot router.
+- bot: Initialized tele_bot.Bot instance holding state maps and Telebot router.
 - startImage: Embedded PNG banner sent on /start.
 */
 
@@ -22,7 +22,7 @@ import (
 	"sync"
 
 	"github.com/Bastien-Antigravity/tele-remote/src/models"
-	"github.com/Bastien-Antigravity/tele-remote/src/telegram/core"
+	tele_bot "github.com/Bastien-Antigravity/tele-remote/src/telegram/bot"
 	"github.com/Bastien-Antigravity/tele-remote/src/telegram/ui"
 
 	tb "gopkg.in/telebot.v3"
@@ -41,15 +41,15 @@ var (
 // -----------------------------------------------------------------------------
 
 // SetupRoutes initializes global middlewares, static handlers, and dynamic reply-keyboard routing.
-func SetupRoutes(bot *core.Bot) {
+func SetupRoutes(bot *tele_bot.Bot) {
 	bot.B.Use(bot.RateLimitMiddleware(), bot.AuthMiddleware(), bot.LoggingMiddleware())
 
 	m := &tb.ReplyMarkup{}
 	btnPowerOff := m.Text(models.BtnPowerOff)
 
 	resetAndShowMainMenu := func(c tb.Context, trigger string) error {
-		convKey := core.GetConvKey(c)
-		bot.Log.Info("Routes : User triggered menu command (cmd=%s, chat_id=%s, user=%s)", trigger, core.MaskChatID(convKey.ChatID), core.MaskChatID(convKey.UserID))
+		convKey := tele_bot.GetConvKey(c)
+		bot.Log.Info("Routes : User triggered menu command (cmd=%s, chat_id=%s, user=%s)", trigger, tele_bot.MaskChatID(convKey.ChatID), tele_bot.MaskChatID(convKey.UserID))
 
 		// Reset user state to main menu
 		bot.Mu.Lock()

@@ -1,23 +1,22 @@
-package core
+package bot
 
-/*
-ESSENTIAL PROCESS:
-Manages the Telegram Bot lifecycle, ChatID authorization middleware, non-blocking
-telemetry broadcast worker, and session-safe in-memory state registry for connected microservices.
-Failure Policy: Drop-Oldest + WARNING on telemetry queue saturation; Reject + WARNING on unauthorized sender.
-
-DATA FLOW:
-1. NewBot initializes the Telebot instance, state maps, and background telemetry worker.
-2. AuthMiddleware validates every incoming Telegram update against the configured AuthorizedIDs before handler execution.
-3. OnTelemetry enqueues incoming component messages into a bounded channel (cap 256) for asynchronous Telegram delivery.
-4. OnDisconnect verifies publisher identity before removing component sessions and purges stale user navigation/input state.
-5. Stop synchronously halts polling, signals the telemetry worker to drain remaining messages, and awaits completion.
-
-KEY PARAMETERS:
-- Cfg.ChatID: Authorized Telegram chat/user ID permitted to interact with the bot.
-- telemetryChan: Bounded 256-slot channel decoupling gRPC stream reads from Telegram HTTP calls.
-- UserStates / UserPaths / PendingInputs / PendingConfirmations: Per-ConversationKey interactive state maps.
-*/
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Manages the Telegram Bot lifecycle, non-blocking telemetry broadcast worker,
+// and session-safe in-memory state registry for connected microservices.
+// Failure Policy: Drop-Oldest + WARNING on telemetry queue saturation; Graceful worker drain on Stop.
+//
+// DATA FLOW:
+// 1. NewBot initializes the Telebot instance, state maps, and background telemetry worker.
+// 2. OnTelemetry enqueues incoming component messages into a bounded channel (cap 256) for asynchronous Telegram delivery.
+// 3. OnDisconnect verifies publisher identity before removing component sessions and purges stale user navigation/input state.
+// 4. Stop synchronously halts polling, signals the telemetry worker to drain remaining messages, and awaits completion.
+//
+// KEY PARAMETERS:
+// - Cfg.ChatID: Authorized Telegram chat/user ID permitted to interact with the bot.
+// - telemetryChan: Bounded 256-slot channel decoupling gRPC stream reads from Telegram HTTP calls.
+// - UserStates / UserPaths / PendingInputs / PendingConfirmations: Per-models.ConversationKey interactive state maps.
+// =============================================================================
 
 import (
 	"context"
@@ -40,17 +39,6 @@ import (
 
 // -----------------------------------------------------------------------------
 
-// ConversationKey aliases models.ConversationKey for convenient access across packages.
-type ConversationKey = models.ConversationKey
-
-// PendingInput aliases models.PendingInput for convenient access across packages.
-type PendingInput = models.PendingInput
-
-// PendingConfirmation aliases models.PendingConfirmation for convenient access across packages.
-type PendingConfirmation = models.PendingConfirmation
-
-// -----------------------------------------------------------------------------
-
 var (
 	testTransportMu sync.RWMutex
 	testTransport   http.RoundTripper
@@ -65,11 +53,11 @@ func SetTestRoundTripper(rt http.RoundTripper) {
 
 // -----------------------------------------------------------------------------
 
-// GetConvKey builds a scoped ConversationKey{ChatID, UserID} from a Telebot context,
+// GetConvKey builds a scoped models.ConversationKey{ChatID, UserID} from a Telebot context,
 // falling back to UserID: 0 when c.Sender() is nil.
-func GetConvKey(c tb.Context) ConversationKey {
+func GetConvKey(c tb.Context) models.ConversationKey {
 	if c == nil {
-		return ConversationKey{}
+		return models.ConversationKey{}
 	}
 	var chatID, userID int64
 	if c.Chat() != nil {
@@ -78,7 +66,7 @@ func GetConvKey(c tb.Context) ConversationKey {
 	if c.Sender() != nil {
 		userID = c.Sender().ID
 	}
-	return ConversationKey{
+	return models.ConversationKey{
 		ChatID: chatID,
 		UserID: userID,
 	}
@@ -151,10 +139,10 @@ type Bot struct {
 	Mu                   sync.RWMutex
 	DynamicMenus         map[string]*models.ComponentMenu
 	Publishers           map[string]tele_interfaces.Publisher
-	UserStates           map[ConversationKey]string
-	PendingInputs        map[ConversationKey]PendingInput
-	PendingConfirmations map[ConversationKey]PendingConfirmation
-	UserPaths            map[ConversationKey][]string
+	UserStates           map[models.ConversationKey]string
+	PendingInputs        map[models.ConversationKey]models.PendingInput
+	PendingConfirmations map[models.ConversationKey]models.PendingConfirmation
+	UserPaths            map[models.ConversationKey][]string
 
 	telemetryChan chan string
 	stopTelemetry chan struct{}
@@ -260,10 +248,10 @@ func NewBot(token, url, chatID string, log unilog_ifaces.Logger, allowedUsers ..
 		Limiter:              NewRateLimiter(DefaultBurstLimit, DefaultRateWindow, DefaultRateCooldown),
 		DynamicMenus:         make(map[string]*models.ComponentMenu),
 		Publishers:           make(map[string]tele_interfaces.Publisher),
-		UserStates:           make(map[ConversationKey]string),
-		PendingInputs:        make(map[ConversationKey]PendingInput),
-		PendingConfirmations: make(map[ConversationKey]PendingConfirmation),
-		UserPaths:            make(map[ConversationKey][]string),
+		UserStates:           make(map[models.ConversationKey]string),
+		PendingInputs:        make(map[models.ConversationKey]models.PendingInput),
+		PendingConfirmations: make(map[models.ConversationKey]models.PendingConfirmation),
+		UserPaths:            make(map[models.ConversationKey][]string),
 		telemetryChan:        make(chan string, 256),
 		stopTelemetry:        make(chan struct{}),
 	}
@@ -372,54 +360,10 @@ func splitTelegramMessage(msg string, maxLen int) []string {
 
 // -----------------------------------------------------------------------------
 
-// IsAuthorized checks whether the incoming Telegram sender (or private chat when sender is nil)
-// matches any configured ChatID or AllowedUsers.
-func (bot *Bot) IsAuthorized(c tb.Context) bool {
-	if bot == nil || bot.Cfg == nil || len(bot.Cfg.AuthorizedIDs) == 0 || c == nil {
-		return false
-	}
-	if c.Sender() != nil {
-		_, ok := bot.Cfg.AuthorizedIDs[c.Sender().ID]
-		return ok
-	}
-	if c.Chat() != nil && c.Chat().ID > 0 {
-		_, ok := bot.Cfg.AuthorizedIDs[c.Chat().ID]
-		return ok
-	}
-	return false
-}
-
-// -----------------------------------------------------------------------------
-
 // SetBurstLimit dynamically updates the RateLimiter's maximum burst threshold.
 func (bot *Bot) SetBurstLimit(limit int) {
 	if bot != nil && limit > 0 {
 		bot.Limiter = NewRateLimiter(limit, DefaultRateWindow, DefaultRateCooldown)
-	}
-}
-
-// -----------------------------------------------------------------------------
-
-// AuthMiddleware rejects any Telegram update from an unauthorized ChatID/Sender.
-func (bot *Bot) AuthMiddleware() tb.MiddlewareFunc {
-	return func(next tb.HandlerFunc) tb.HandlerFunc {
-		return func(c tb.Context) error {
-			if !bot.IsAuthorized(c) {
-				var chatID, userID int64
-				var username string
-				if c != nil && c.Chat() != nil {
-					chatID = c.Chat().ID
-				}
-				if c != nil && c.Sender() != nil {
-					userID = c.Sender().ID
-					username = c.Sender().Username
-				}
-				bot.Log.Warning("Bot : Unauthorized Telegram access attempt rejected (chat_id=%s, user_id=%s, username=%s)",
-					MaskChatID(chatID), MaskChatID(userID), username)
-				return bot.Send(c, "⛔ Unauthorized access.")
-			}
-			return next(c)
-		}
 	}
 }
 
@@ -500,38 +444,6 @@ func (bot *Bot) OnDisconnect(clientID string, pub ...tele_interfaces.Publisher) 
 	for key, pending := range bot.PendingInputs {
 		if pending.ClientID == clientID {
 			delete(bot.PendingInputs, key)
-		}
-	}
-}
-
-// -----------------------------------------------------------------------------
-
-// LoggingMiddleware intercepts all incoming messages for auditing.
-func (bot *Bot) LoggingMiddleware() tb.MiddlewareFunc {
-	return func(next tb.HandlerFunc) tb.HandlerFunc {
-		return func(c tb.Context) error {
-			var chatID, userID int64
-			if c != nil && c.Chat() != nil {
-				chatID = c.Chat().ID
-			}
-			if c != nil && c.Sender() != nil {
-				userID = c.Sender().ID
-			}
-			if c != nil && c.Message() != nil {
-				convKey := GetConvKey(c)
-				bot.Mu.RLock()
-				_, hasPending := bot.PendingInputs[convKey]
-				bot.Mu.RUnlock()
-
-				loggedText := c.Text()
-				if hasPending {
-					loggedText = "[REDACTED_PENDING_INPUT]"
-				}
-				bot.Log.Info("Bot : Received message (chat_id=%s, user=%s, text=%s)", MaskChatID(chatID), MaskChatID(userID), loggedText)
-			} else if c != nil && c.Callback() != nil {
-				bot.Log.Info("Bot : Received callback (chat_id=%s, user=%s, data=%s)", MaskChatID(chatID), MaskChatID(userID), c.Callback().Data)
-			}
-			return next(c)
 		}
 	}
 }

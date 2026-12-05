@@ -1,15 +1,17 @@
-package core
+package bot
 
 import (
 	"testing"
 	"time"
+
+	"github.com/Bastien-Antigravity/tele-remote/src/models"
 )
 
 // -----------------------------------------------------------------------------
 
 func TestRateLimiter_BurstAllowedThenThrottled(t *testing.T) {
 	rl := NewRateLimiter(3, 500*time.Millisecond, 1*time.Second)
-	key := ConversationKey{ChatID: 100, UserID: 200}
+	key := models.ConversationKey{ChatID: 100, UserID: 200}
 
 	// 1-3: within limit
 	for i := 1; i <= 3; i++ {
@@ -57,8 +59,8 @@ func TestRateLimiter_BurstAllowedThenThrottled(t *testing.T) {
 
 func TestRateLimiter_IndependentConversations(t *testing.T) {
 	rl := NewRateLimiter(2, 500*time.Millisecond, 1*time.Second)
-	key1 := ConversationKey{ChatID: 100, UserID: 200}
-	key2 := ConversationKey{ChatID: 100, UserID: 300}
+	key1 := models.ConversationKey{ChatID: 100, UserID: 200}
+	key2 := models.ConversationKey{ChatID: 100, UserID: 300}
 
 	// Saturate key1
 	rl.Allow(key1)
@@ -79,7 +81,7 @@ func TestRateLimiter_IndependentConversations(t *testing.T) {
 
 func TestRateLimiter_NilSafe(t *testing.T) {
 	var rl *RateLimiter
-	key := ConversationKey{ChatID: 100, UserID: 200}
+	key := models.ConversationKey{ChatID: 100, UserID: 200}
 	allowed, warn := rl.Allow(key)
 	if !allowed || warn {
 		t.Fatalf("Nil RateLimiter should safely allow requests")
@@ -92,7 +94,7 @@ func TestRateLimiter_MaxTrackedClientsEviction(t *testing.T) {
 	rl := NewRateLimiter(5, 500*time.Millisecond, 1*time.Second)
 
 	for i := 0; i < MaxTrackedClients+10; i++ {
-		key := ConversationKey{ChatID: int64(i + 1), UserID: int64(i + 1)}
+		key := models.ConversationKey{ChatID: int64(i + 1), UserID: int64(i + 1)}
 		allowed, _ := rl.Allow(key)
 		if !allowed {
 			t.Fatalf("First request for key %v expected to be allowed", key)

@@ -1,12 +1,14 @@
-package main
+package contracts
 
 import (
 	"strings"
 	"testing"
 )
 
-func TestBuildTeleRemoteContracts(t *testing.T) {
-	contracts := buildTeleRemoteContracts("127.0.0.1:1863", "https://api.telegram.org", 1863)
+// -----------------------------------------------------------------------------
+
+func TestBuildExchangeContracts(t *testing.T) {
+	contracts := BuildExchangeContracts("127.0.0.1:1863", "https://api.telegram.org", 1863)
 	if len(contracts) != 2 {
 		t.Fatalf("expected 2 tele-remote contracts, got %d", len(contracts))
 	}

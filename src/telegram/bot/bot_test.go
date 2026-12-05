@@ -1,4 +1,4 @@
-package core
+package bot
 
 import (
 	"context"
@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Bastien-Antigravity/tele-remote/src/models"
 
 	unilog_ifaces "github.com/Bastien-Antigravity/universal-logger/src/interfaces"
 
@@ -392,9 +394,9 @@ func TestBot_LoggingMiddlewareRedactsPendingInput(t *testing.T) {
 	}
 	defer func() { _ = bot.Stop() }()
 
-	convKey := ConversationKey{ChatID: 12345678, UserID: 12345678}
+	convKey := models.ConversationKey{ChatID: 12345678, UserID: 12345678}
 	bot.Mu.Lock()
-	bot.PendingInputs[convKey] = PendingInput{ClientID: "auth-service"}
+	bot.PendingInputs[convKey] = models.PendingInput{ClientID: "auth-service"}
 	bot.Mu.Unlock()
 
 	mw := bot.LoggingMiddleware()
