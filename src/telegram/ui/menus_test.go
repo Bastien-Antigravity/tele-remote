@@ -642,7 +642,7 @@ func TestShowMainMenu_OpenMFEPriorityAndDuplicateOrderTolerance(t *testing.T) {
 	expected := []string{
 		"📂 Web UI",         // priority 5
 		"📂 Squad Manager",  // priority 10
-		"⚙️ Config Server",  // default priority 20
+		"⚙️ Config Server", // default priority 20
 		"📂 Trading Desk",   // duplicate priority 20 ("Config Server" < "Trading Desk")
 		"📂 Metrics Engine", // explicit component_priority 50
 		"📂 Alpha Worker",   // default priority 100

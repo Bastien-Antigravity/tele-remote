@@ -109,4 +109,3 @@ func TestRateLimiter_MaxTrackedClientsEviction(t *testing.T) {
 		t.Fatalf("Expected len(rl.clients) <= %d, got %d", MaxTrackedClients, count)
 	}
 }
-
