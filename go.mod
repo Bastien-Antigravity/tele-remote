@@ -3,8 +3,8 @@ module github.com/Bastien-Antigravity/tele-remote
 go 1.25.8
 
 require (
-	github.com/Bastien-Antigravity/microservice-toolbox v0.0.2-0.20261221224820-12f09c654bdf
-	github.com/Bastien-Antigravity/universal-logger v0.0.2-0.20261221224843-a499c70c26c6
+	github.com/Bastien-Antigravity/microservice-toolbox v0.0.2-0.20261221225918-f1681c4534af
+	github.com/Bastien-Antigravity/universal-logger v0.0.2-0.20261221225943-916342fd0368
 	google.golang.org/grpc v1.81.1
 	google.golang.org/protobuf v1.36.11
 	gopkg.in/telebot.v3 v3.3.8
@@ -12,7 +12,7 @@ require (
 
 require (
 	github.com/Bastien-Antigravity/distributed-config v0.0.2-0.20261220205633-fe9d40f37a24 // indirect
-	github.com/Bastien-Antigravity/flexible-logger v0.0.2-0.20261221224749-f6d3cf0e75a6 // indirect
+	github.com/Bastien-Antigravity/flexible-logger v0.0.2-0.20261221225847-93ce0357dba3 // indirect
 )
 
 require (
