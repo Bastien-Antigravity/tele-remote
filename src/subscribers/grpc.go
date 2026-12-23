@@ -1,26 +1,26 @@
 package subscribers
 
-/*
-ESSENTIAL PROCESS:
-Implements the gRPC transport listener for Tele-Remote, delegating dynamic
-local/remote TLS/mTLS policy enforcement to microservice-toolbox while enforcing
-bearer token authentication, registration-first stream gating, and bounded shutdown.
-Failure Policy: Fail-Fast on cold-path bind/TLS errors; Drop + PermissionDenied on unauthorized streams.
-
-DATA FLOW:
-1. ConfigureSecurity initializes DynamicTransportCredentials synchronously on the cold path.
-2. Bind opens the TCP listener synchronously on the cold path so startup fails fast before readiness is announced.
-3. StartListen configures WireTap interceptors and DynamicTransportCredentials and serves TeleRemoteServiceServer.
-4. UpdateRuntimeSecurity hot-reloads authToken and TLS policy via DynamicTransportCredentials.UpdatePolicy.
-5. Connect enforces optional authToken validation, requires a valid Registration frame before telemetry/qmsg frames, pins component identity, and evicts stalled streams if outbound sends time out.
-6. Shutdown closes stopCh to unblock active streams and runs GracefulStop bounded by gracefulTimeout before forcing Stop.
-
-KEY PARAMETERS:
-- bindIP/bindPort: Configured IP/hostname and TCP port for the gRPC server listener.
-- cbs: Callback hooks linking transport events to the Telegram bot core.
-- tlsPolicy/dynCreds: Runtime-updatable Option A X.509 TLS/mTLS policy and credentials.
-- authToken: Optional shared secret validated against x-tele-auth or authorization metadata.
-*/
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Implements the gRPC transport listener for Tele-Remote, delegating dynamic
+// local/remote TLS/mTLS policy enforcement to microservice-toolbox while enforcing
+// bearer token authentication, registration-first stream gating, and bounded shutdown.
+// Failure Policy: Fail-Fast on cold-path bind/TLS errors; Drop + PermissionDenied on unauthorized streams.
+//
+// DATA FLOW:
+// 1. ConfigureSecurity initializes DynamicTransportCredentials synchronously on the cold path.
+// 2. Bind opens the TCP listener synchronously on the cold path so startup fails fast before readiness is announced.
+// 3. StartListen configures WireTap interceptors and DynamicTransportCredentials and serves TeleRemoteServiceServer.
+// 4. UpdateRuntimeSecurity hot-reloads authToken and TLS policy via DynamicTransportCredentials.UpdatePolicy.
+// 5. Connect enforces optional authToken validation, requires a valid Registration frame before telemetry/qmsg frames, pins component identity, and evicts stalled streams if outbound sends time out.
+// 6. Shutdown closes stopCh to unblock active streams and runs GracefulStop bounded by gracefulTimeout before forcing Stop.
+//
+// KEY PARAMETERS:
+// - bindIP/bindPort: Configured IP/hostname and TCP port for the gRPC server listener.
+// - cbs: Callback hooks linking transport events to the Telegram bot core.
+// - tlsPolicy/dynCreds: Runtime-updatable Option A X.509 TLS/mTLS policy and credentials.
+// - authToken: Optional shared secret validated against x-tele-auth or authorization metadata.
+// =============================================================================
 
 import (
 	"context"
@@ -30,6 +30,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/Bastien-Antigravity/tele-remote/src/grpc_control"
 	tele_interfaces "github.com/Bastien-Antigravity/tele-remote/src/interfaces"
@@ -208,6 +209,17 @@ func (s *GrpcSubscriber) StartListen(ctx context.Context, cbs tele_interfaces.Su
 
 // -----------------------------------------------------------------------------
 
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// -----------------------------------------------------------------------------
+
 func validateStreamAuth(ctx context.Context, expectedToken string) bool {
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
@@ -320,13 +332,14 @@ func (s *GrpcSubscriber) Connect(stream grpc_control.TeleRemoteService_ConnectSe
 		compName := strings.TrimSpace(msg.ComponentName)
 		if !registered {
 			_, isReg := msg.Payload.(*grpc_control.ComponentMessage_Registration)
-			if !isReg || compName == "" || len(compName) > 64 || msg.Port < 0 || msg.Port > 65535 {
-				s.log.Warning("GrpcSubscriber : Unauthorized gRPC stream frame before registration (component=%s)", compName)
+			host := strings.TrimSpace(msg.Host)
+			if !isReg || compName == "" || len(compName) > 64 || hasControlChars(msg.ComponentName) || len(host) > 255 || hasControlChars(msg.Host) || msg.Port < 0 || msg.Port > 65535 {
+				s.log.Warning("GrpcSubscriber : Unauthorized gRPC stream frame before valid registration (component=%q)", compName)
 				return status.Errorf(codes.PermissionDenied, "⛔ Unauthorized access: component registration required before sending telemetry")
 			}
 			registered = true
 			registeredComponent = compName
-			clientID = fmt.Sprintf("%s:%s:%d", compName, strings.TrimSpace(msg.Host), msg.Port)
+			clientID = fmt.Sprintf("%s:%s:%d", compName, host, msg.Port)
 			s.log.Logon("GrpcSubscriber : New client connected via gRPC (id=%s)", clientID)
 		} else if compName != "" && compName != registeredComponent {
 			s.log.Warning("GrpcSubscriber : Unauthorized gRPC stream frame: component identity mismatch (expected=%s, got=%s)", registeredComponent, compName)

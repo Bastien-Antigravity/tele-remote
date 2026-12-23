@@ -4,7 +4,7 @@ package bot
 // ESSENTIAL PROCESS:
 // Manages the Telegram Bot lifecycle, non-blocking telemetry broadcast worker,
 // and session-safe in-memory state registry for connected microservices.
-// Failure Policy: Drop-Oldest + WARNING on telemetry queue saturation; Graceful worker drain on Stop.
+// Failure Policy: Drop-Newest + throttled aggregated WARNING on telemetry queue saturation; deterministic drain on Stop.
 //
 // DATA FLOW:
 // 1. NewBot initializes the Telebot instance, state maps, and background telemetry worker.
@@ -20,7 +20,9 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -39,9 +41,16 @@ import (
 
 // -----------------------------------------------------------------------------
 
+const (
+	defaultTelegramRequestTimeout  = 10 * time.Second
+	defaultTelegramLongPollTimeout = 25 * time.Second
+	telemetryDropWarnCooldown      = 5 * time.Second
+)
+
 var (
-	testTransportMu sync.RWMutex
-	testTransport   http.RoundTripper
+	testTransportMu    sync.RWMutex
+	testTransport      http.RoundTripper
+	testRequestTimeout time.Duration
 )
 
 // SetTestRoundTripper overrides the base HTTP RoundTripper used by NewBot during unit tests.
@@ -49,6 +58,34 @@ func SetTestRoundTripper(rt http.RoundTripper) {
 	testTransportMu.Lock()
 	testTransport = rt
 	testTransportMu.Unlock()
+}
+
+// SetTestRequestTimeout overrides the per-call unary Telegram HTTP request timeout during unit tests.
+func SetTestRequestTimeout(d time.Duration) {
+	testTransportMu.Lock()
+	testRequestTimeout = d
+	testTransportMu.Unlock()
+}
+
+// -----------------------------------------------------------------------------
+
+func redactBotToken(msg, token string) string {
+	if token == "" || msg == "" {
+		return msg
+	}
+	return strings.ReplaceAll(msg, token, "[REDACTED_BOT_TOKEN]")
+}
+
+// RedactErr returns a sanitized error string with the configured Telegram bot token stripped.
+func (bot *Bot) RedactErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	token := ""
+	if bot != nil && bot.Cfg != nil {
+		token = bot.Cfg.TelegramToken
+	}
+	return redactBotToken(err.Error(), token)
 }
 
 // -----------------------------------------------------------------------------
@@ -144,28 +181,73 @@ type Bot struct {
 	PendingConfirmations map[models.ConversationKey]models.PendingConfirmation
 	UserPaths            map[models.ConversationKey][]string
 
-	telemetryChan chan string
-	stopTelemetry chan struct{}
-	telemetryWg   sync.WaitGroup
-	started       atomic.Bool
-	stopOnce      sync.Once
+	telemetryMu      sync.RWMutex
+	telemetryChan    chan string
+	telemetryWg      sync.WaitGroup
+	droppedTelemetry atomic.Uint64
+	lastDropWarnNano atomic.Int64
+	started          atomic.Bool
+	stopped          atomic.Bool
+	stopOnce         sync.Once
 }
 
 // -----------------------------------------------------------------------------
 
-// keepAliveTransport wraps a base RoundTripper and returns a shallow copy of the response.
-// This prevents third-party callers (such as telebot.v3) that mutate resp.Close = true from
-// causing Go's persistConn.readLoop to tear down warm TCP/TLS keep-alive connections.
+type cancelOnCloseBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *cancelOnCloseBody) Close() error {
+	b.cancel()
+	return b.ReadCloser.Close()
+}
+
+// keepAliveTransport wraps a base RoundTripper to enforce per-call Telegram request deadlines,
+// strip bot tokens from transport errors, and return a shallow copy of the response so
+// third-party callers (such as telebot.v3) mutating resp.Close do not drop warm keep-alive conns.
 type keepAliveTransport struct {
-	base http.RoundTripper
+	base           http.RoundTripper
+	token          string
+	requestTimeout time.Duration
+	pollTimeout    time.Duration
 }
 
 func (t *keepAliveTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	timeout := t.requestTimeout
+	if req.URL != nil && strings.HasSuffix(req.URL.Path, "/getUpdates") {
+		timeout = t.pollTimeout
+	}
+
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		deadline, hasDeadline := req.Context().Deadline()
+		if !hasDeadline || time.Until(deadline) > timeout {
+			var ctx context.Context
+			ctx, cancel = context.WithTimeout(req.Context(), timeout)
+			req = req.Clone(ctx)
+		}
+	}
+
 	resp, err := t.base.RoundTrip(req)
 	if err != nil {
-		return nil, err
+		if cancel != nil {
+			cancel()
+		}
+		return nil, errors.New(redactBotToken(err.Error(), t.token))
 	}
+
 	shallow := *resp
+	if cancel != nil {
+		if shallow.Body != nil {
+			shallow.Body = &cancelOnCloseBody{
+				ReadCloser: shallow.Body,
+				cancel:     cancel,
+			}
+		} else {
+			cancel()
+		}
+	}
 	return &shallow, nil
 }
 
@@ -175,6 +257,7 @@ func (t *keepAliveTransport) RoundTrip(req *http.Request) (*http.Response, error
 func NewBot(token, url, chatID string, log unilog_ifaces.Logger, allowedUsers ...string) (*Bot, error) {
 	testTransportMu.RLock()
 	baseRT := testTransport
+	customTimeout := testRequestTimeout
 	testTransportMu.RUnlock()
 
 	if baseRT == nil {
@@ -193,9 +276,18 @@ func NewBot(token, url, chatID string, log unilog_ifaces.Logger, allowedUsers ..
 		}
 	}
 
+	reqTimeout := defaultTelegramRequestTimeout
+	if customTimeout > 0 {
+		reqTimeout = customTimeout
+	}
+
 	httpClient := &http.Client{
-		Transport: &keepAliveTransport{base: baseRT},
-		Timeout:   time.Minute,
+		Transport: &keepAliveTransport{
+			base:           baseRT,
+			token:          token,
+			requestTimeout: reqTimeout,
+			pollTimeout:    defaultTelegramLongPollTimeout,
+		},
 	}
 
 	pref := tb.Settings{
@@ -212,7 +304,7 @@ func NewBot(token, url, chatID string, log unilog_ifaces.Logger, allowedUsers ..
 
 	b, err := tb.NewBot(pref)
 	if err != nil {
-		return nil, fmt.Errorf("failed to init bot: %w", err)
+		return nil, fmt.Errorf("failed to init bot: %s", redactBotToken(err.Error(), token))
 	}
 
 	allowedStr := ""
@@ -253,7 +345,6 @@ func NewBot(token, url, chatID string, log unilog_ifaces.Logger, allowedUsers ..
 		PendingConfirmations: make(map[models.ConversationKey]models.PendingConfirmation),
 		UserPaths:            make(map[models.ConversationKey][]string),
 		telemetryChan:        make(chan string, 256),
-		stopTelemetry:        make(chan struct{}),
 	}
 
 	bot.telemetryWg.Add(1)
@@ -264,26 +355,41 @@ func NewBot(token, url, chatID string, log unilog_ifaces.Logger, allowedUsers ..
 
 // -----------------------------------------------------------------------------
 
-func (bot *Bot) runTelemetryWorker() {
-	defer bot.telemetryWg.Done()
-	for {
-		select {
-		case msg, ok := <-bot.telemetryChan:
-			if !ok {
-				return
-			}
-			bot.Broadcast(msg)
-		case <-bot.stopTelemetry:
-			for {
-				select {
-				case msg := <-bot.telemetryChan:
-					bot.Broadcast(msg)
-				default:
-					return
-				}
-			}
+// IsStopped reports whether Bot.Stop has initiated shutdown.
+func (bot *Bot) IsStopped() bool {
+	return bot == nil || bot.stopped.Load()
+}
+
+// -----------------------------------------------------------------------------
+
+func (bot *Bot) flushDroppedTelemetryWarning(force bool) {
+	if bot.droppedTelemetry.Load() == 0 {
+		return
+	}
+	nowNano := time.Now().UnixNano()
+	if !force {
+		lastNano := bot.lastDropWarnNano.Load()
+		if lastNano != 0 && nowNano-lastNano < int64(telemetryDropWarnCooldown) {
+			return
+		}
+		if !bot.lastDropWarnNano.CompareAndSwap(lastNano, nowNano) {
+			return
 		}
 	}
+	if dropped := bot.droppedTelemetry.Swap(0); dropped > 0 {
+		bot.Log.Warning("Bot : Telemetry queue full; dropped %d message(s)", dropped)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func (bot *Bot) runTelemetryWorker() {
+	defer bot.telemetryWg.Done()
+	for msg := range bot.telemetryChan {
+		bot.flushDroppedTelemetryWarning(false)
+		bot.Broadcast(msg)
+	}
+	bot.flushDroppedTelemetryWarning(true)
 }
 
 // -----------------------------------------------------------------------------
@@ -301,7 +407,7 @@ func (bot *Bot) Start(ctx context.Context) {
 		{Text: "menu", Description: "Open Antigravity Remote main menu"},
 		{Text: "start", Description: "Reset session and open main menu"},
 	}); err != nil {
-		bot.Log.Warning("Bot : Failed to register Telegram bot menu commands: %v", err)
+		bot.Log.Warning("Bot : Failed to register Telegram bot menu commands: %s", bot.RedactErr(err))
 	}
 	bot.B.Start()
 }
@@ -315,7 +421,10 @@ func (bot *Bot) Stop() error {
 	}
 	bot.stopOnce.Do(func() {
 		bot.Log.Info("Bot : Shutting down Telebot gracefully...")
-		close(bot.stopTelemetry)
+		bot.telemetryMu.Lock()
+		bot.stopped.Store(true)
+		close(bot.telemetryChan)
+		bot.telemetryMu.Unlock()
 		if bot.started.Load() && bot.B != nil {
 			bot.B.Stop()
 		}
@@ -360,10 +469,10 @@ func splitTelegramMessage(msg string, maxLen int) []string {
 
 // -----------------------------------------------------------------------------
 
-// SetBurstLimit dynamically updates the RateLimiter's maximum burst threshold.
+// SetBurstLimit dynamically updates the RateLimiter's maximum burst threshold in-place.
 func (bot *Bot) SetBurstLimit(limit int) {
-	if bot != nil && limit > 0 {
-		bot.Limiter = NewRateLimiter(limit, DefaultRateWindow, DefaultRateCooldown)
+	if bot != nil && bot.Limiter != nil && limit > 0 {
+		bot.Limiter.SetMaxRequests(limit)
 	}
 }
 
@@ -385,7 +494,7 @@ func (bot *Bot) Broadcast(msg string) {
 			chat := &tb.Chat{ID: chatID}
 			for _, chunk := range chunks {
 				if _, err := bot.B.Send(chat, chunk); err != nil {
-					bot.Log.Error("Bot : Failed to broadcast telemetry to chat %s: %v", MaskChatID(chatID), err)
+					bot.Log.Error("Bot : Failed to broadcast telemetry to chat %s: %s", MaskChatID(chatID), bot.RedactErr(err))
 				}
 			}
 		}(id)
@@ -397,15 +506,30 @@ func (bot *Bot) Broadcast(msg string) {
 
 // OnTelemetry enqueues incoming logs or events non-blockingly for asynchronous delivery to the admin chat.
 func (bot *Bot) OnTelemetry(msg string) {
-	select {
-	case <-bot.stopTelemetry:
+	bot.telemetryMu.RLock()
+	if bot.stopped.Load() {
+		bot.telemetryMu.RUnlock()
 		return
-	default:
 	}
+	enqueued := false
 	select {
 	case bot.telemetryChan <- msg:
+		enqueued = true
 	default:
-		bot.Log.Warning("Bot : Telemetry queue full; dropping message")
+	}
+	bot.telemetryMu.RUnlock()
+
+	if !enqueued {
+		bot.droppedTelemetry.Add(1)
+		nowNano := time.Now().UnixNano()
+		lastNano := bot.lastDropWarnNano.Load()
+		if lastNano == 0 || nowNano-lastNano >= int64(telemetryDropWarnCooldown) {
+			if bot.lastDropWarnNano.CompareAndSwap(lastNano, nowNano) {
+				if dropped := bot.droppedTelemetry.Swap(0); dropped > 0 {
+					bot.Log.Warning("Bot : Telemetry queue full; dropped %d message(s)", dropped)
+				}
+			}
+		}
 	}
 }
 

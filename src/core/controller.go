@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -47,14 +48,17 @@ import (
 
 // Controller orchestrates Tele-Remote's bot gateway, gRPC subscriber, and live reload lifecycle.
 type Controller struct {
-	appConfig       *toolbox_config.AppConfig
-	log             unilog_ifaces.Logger
-	bot             *tele_bot.Bot
-	grpcSub         *subscribers.GrpcSubscriber
-	grpcAddr        string
-	botURL          string
-	bindPort        int
-	initialMenuPush sync.Once
+	appConfig        *toolbox_config.AppConfig
+	log              unilog_ifaces.Logger
+	bot              *tele_bot.Bot
+	grpcSub          *subscribers.GrpcSubscriber
+	bindIP           string
+	grpcAddr         string
+	botURL           string
+	bindPort         int
+	initialMenuPush  sync.Once
+	menuTimerMu      sync.Mutex
+	initialMenuTimer *time.Timer
 }
 
 // -----------------------------------------------------------------------------
@@ -70,11 +74,47 @@ func decryptOptionalSecret(appConfig *toolbox_config.AppConfig, raw string) (str
 // -----------------------------------------------------------------------------
 
 func buildTLSPolicy(appConfig *toolbox_config.AppConfig, tr models.TeleRemoteCap) toolbox_network.TLSPolicy {
+	mode := strings.TrimSpace(tr.TLSMode)
+	if mode == "" {
+		mode = strings.TrimSpace(appConfig.GetLocalString("tls.mode"))
+	}
+	if envMode := strings.TrimSpace(os.Getenv("BASTIEN_TLS_MODE")); envMode != "" {
+		if mode == "" || strings.EqualFold(mode, "auto") {
+			mode = envMode
+		}
+	}
 	return toolbox_network.TLSPolicy{
 		Enabled:  models.ParseCapBool(tr.TLSEnabled),
-		Mode:     strings.TrimSpace(tr.TLSMode),
+		Mode:     toolbox_network.NormalizeTLSMode(mode),
 		LocalTLS: appConfig.GetLocalTLSConfig("tele_remote"),
 	}
+}
+
+// -----------------------------------------------------------------------------
+
+func validateRemoteTransportSecurity(bindIP string, policy toolbox_network.TLSPolicy, authToken string, appConfig *toolbox_config.AppConfig) error {
+	var isRemote bool
+	if os.Getenv("DOCKER_ENV") == "true" {
+		pubIP := ""
+		if appConfig != nil {
+			pubIP = strings.TrimSpace(appConfig.GetPublicIP())
+		}
+		isRemote = pubIP != "" && !toolbox_network.IsLocalAddress(pubIP)
+	} else {
+		isRemote = !toolbox_network.IsLocalAddress(bindIP)
+	}
+
+	if !isRemote {
+		return nil
+	}
+
+	mode := toolbox_network.NormalizeTLSMode(policy.Mode)
+	hasTLS := mode != "disabled" && (policy.Enabled || mode == "strict" || mode == "required" || mode == "remote_only")
+	hasAuthToken := strings.TrimSpace(authToken) != ""
+	if !hasTLS && !hasAuthToken {
+		return fmt.Errorf("insecure non-loopback bind (%s) requires TLS/mTLS or auth_token", bindIP)
+	}
+	return nil
 }
 
 // -----------------------------------------------------------------------------
@@ -117,14 +157,14 @@ func NewController(appConfig *toolbox_config.AppConfig, log unilog_ifaces.Logger
 		tokens := strings.FieldsFunc(rawAllowedUsers, func(r rune) bool {
 			return r == ',' || r == ';'
 		})
-		for _, tok := range tokens {
+		for idx, tok := range tokens {
 			t := strings.TrimSpace(tok)
 			if t == "" {
 				continue
 			}
 			dec, decErr := appConfig.DecryptSecret(t)
 			if decErr != nil {
-				log.Warning("Failed to decrypt allowed user token '%s': %v (skipping)", t, decErr)
+				log.Warning("Failed to decrypt allowed_users entry #%d: %v (skipping)", idx+1, decErr)
 				continue
 			}
 			decryptedAllowedUsers = append(decryptedAllowedUsers, dec)
@@ -167,6 +207,10 @@ func NewController(appConfig *toolbox_config.AppConfig, log unilog_ifaces.Logger
 
 	grpcSub := subscribers.NewGrpcSubscriber(log, bindIP, bindPort)
 	initialPolicy := buildTLSPolicy(appConfig, tr)
+	if secCheckErr := validateRemoteTransportSecurity(bindIP, initialPolicy, authToken, appConfig); secCheckErr != nil {
+		_ = bot.Stop()
+		return nil, fmt.Errorf("failed to validate Tele-Remote remote security policy: %w", secCheckErr)
+	}
 	if secErr := grpcSub.ConfigureSecurity(initialPolicy, authToken); secErr != nil {
 		_ = bot.Stop()
 		return nil, fmt.Errorf("failed to initialize Tele-Remote gRPC TLS security: %w", secErr)
@@ -181,6 +225,7 @@ func NewController(appConfig *toolbox_config.AppConfig, log unilog_ifaces.Logger
 		log:       log,
 		bot:       bot,
 		grpcSub:   grpcSub,
+		bindIP:    bindIP,
 		grpcAddr:  grpcAddr,
 		botURL:    botURL,
 		bindPort:  bindPort,
@@ -206,6 +251,10 @@ func (c *Controller) handleLiveConfUpdate(_ map[string]interface{}) {
 	}
 
 	updatedPolicy := buildTLSPolicy(c.appConfig, updatedTr)
+	if secCheckErr := validateRemoteTransportSecurity(c.bindIP, updatedPolicy, updatedAuthToken, c.appConfig); secCheckErr != nil {
+		c.log.Error("Live security reload rejected (retaining previous policy): %v", secCheckErr)
+		return
+	}
 	if updErr := c.grpcSub.UpdateRuntimeSecurity(updatedPolicy, updatedAuthToken); updErr != nil {
 		c.log.Error("Live TLS security reload rejected (retaining previous policy): %v", updErr)
 		return
@@ -249,10 +298,40 @@ func (c *Controller) Contracts() []toolbox_spec.ExchangeContract {
 
 // -----------------------------------------------------------------------------
 
-// RegisterLifecycle hooks gRPC subscriber and Telegram bot teardown into the lifecycle manager.
+func (c *Controller) stopIngress() error {
+	c.menuTimerMu.Lock()
+	if c.initialMenuTimer != nil {
+		c.initialMenuTimer.Stop()
+		c.initialMenuTimer = nil
+	}
+	c.menuTimerMu.Unlock()
+	if c.grpcSub != nil {
+		return c.grpcSub.Close()
+	}
+	return nil
+}
+
+// -----------------------------------------------------------------------------
+
+// Close stops gRPC ingress and drains the Telegram bot worker cleanly.
+func (c *Controller) Close() error {
+	if c == nil {
+		return nil
+	}
+	_ = c.stopIngress()
+	if c.bot != nil {
+		return c.bot.Stop()
+	}
+	return nil
+}
+
+// -----------------------------------------------------------------------------
+
+// RegisterLifecycle hooks Telegram bot drain and gRPC subscriber teardown in LIFO order
+// so gRPC ingress stops before the Telegram telemetry worker drains.
 func (c *Controller) RegisterLifecycle(lm *toolbox_lifecycle.Manager) {
-	lm.Register("gRPC_Subscriber", c.grpcSub.Close)
 	lm.Register("Telegram_Bot", c.bot.Stop)
+	lm.Register("gRPC_Subscriber", c.stopIngress)
 }
 
 // -----------------------------------------------------------------------------
@@ -264,11 +343,13 @@ func (c *Controller) Start(ctx context.Context, cancel context.CancelFunc) {
 		OnRegistration: func(clientID, componentName, menuJSON string, pub tele_interfaces.Publisher) {
 			ui.OnComponentConnected(c.bot, clientID, componentName, menuJSON, pub)
 			c.initialMenuPush.Do(func() {
-				time.AfterFunc(2500*time.Millisecond, func() {
-					if ctx.Err() == nil {
+				c.menuTimerMu.Lock()
+				c.initialMenuTimer = time.AfterFunc(2500*time.Millisecond, func() {
+					if ctx.Err() == nil && !c.bot.IsStopped() {
 						ui.PushMainMenuToAdmins(c.bot)
 					}
 				})
+				c.menuTimerMu.Unlock()
 			})
 		},
 		OnDisconnect: c.bot.OnDisconnect,

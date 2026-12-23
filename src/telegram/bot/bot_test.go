@@ -3,11 +3,14 @@ package bot
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -93,6 +96,7 @@ type MockLogger struct {
 	mu       sync.Mutex
 	warnings []string
 	infos    []string
+	errors   []string
 }
 
 func (m *MockLogger) Debug(f string, a ...any) {}
@@ -116,7 +120,11 @@ func (m *MockLogger) Warning(f string, a ...any) {
 	defer m.mu.Unlock()
 	m.warnings = append(m.warnings, fmt.Sprintf(f, a...))
 }
-func (m *MockLogger) Error(f string, a ...any)    {}
+func (m *MockLogger) Error(f string, a ...any) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.errors = append(m.errors, fmt.Sprintf(f, a...))
+}
 func (m *MockLogger) Critical(f string, a ...any) {}
 
 // -----------------------------------------------------------------------------
@@ -462,5 +470,252 @@ func TestSplitTelegramMessage_ChunksLongMessages(t *testing.T) {
 	}
 	if strings.Join(chunks, "") != longMsg {
 		t.Fatal("Rejoined chunks do not match original message")
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestBot_SetBurstLimit_ConcurrentWithMiddleware(t *testing.T) {
+	ms := newMockTelegramServer()
+	defer ms.Close()
+
+	bot, err := NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
+	if err != nil {
+		t.Fatalf("Failed to init bot: %v", err)
+	}
+	defer func() { _ = bot.Stop() }()
+
+	rlMw := bot.RateLimitMiddleware()
+	handler := rlMw(func(c tb.Context) error { return nil })
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 80; i++ {
+				if id%2 == 0 {
+					bot.SetBurstLimit(10 + (i % 40))
+				} else {
+					_ = handler(newFakeContext(12345678, 12345678, "ping"))
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+// -----------------------------------------------------------------------------
+
+func TestBot_AuthBeforeRateLimit_IsolatesAuthorizedBucketsAndThrottlesUnauth(t *testing.T) {
+	ms := newMockTelegramServer()
+	defer ms.Close()
+
+	logger := &MockLogger{}
+	bot, err := NewBot("12345:TEST_TOKEN", ms.URL, "12345678", logger)
+	if err != nil {
+		t.Fatalf("Failed to init bot: %v", err)
+	}
+	defer func() { _ = bot.Stop() }()
+
+	chain := bot.AuthMiddleware()(bot.RateLimitMiddleware()(func(c tb.Context) error {
+		return nil
+	}))
+
+	// 1. Seed an authorized operator in bot.Limiter.clients
+	authCtx := newFakeContext(12345678, 12345678, "/menu")
+	if err := chain(authCtx); err != nil {
+		t.Fatalf("Authorized request failed: %v", err)
+	}
+
+	// 2. Flood from MaxTrackedClients+20 unauthorized senders -> authorized bucket must NOT be evicted
+	for i := 0; i < MaxTrackedClients+20; i++ {
+		uid := int64(900000 + i)
+		_ = chain(newFakeContext(uid, uid, "/start"))
+	}
+
+	bot.Limiter.mu.Lock()
+	trackedAuthorized := len(bot.Limiter.clients)
+	_, hasAuthOperator := bot.Limiter.clients[models.ConversationKey{ChatID: 12345678, UserID: 12345678}]
+	bot.Limiter.mu.Unlock()
+
+	if trackedAuthorized != 1 || !hasAuthOperator {
+		t.Fatalf("Expected only the 1 authorized operator in Limiter.clients, got count=%d hasAuth=%v", trackedAuthorized, hasAuthOperator)
+	}
+
+	// 3. Repeated unauthorized hits from the same ConversationKey within cooldown must suppress duplicate replies
+	spamCtx := newFakeContext(7777777, 7777777, "spam")
+	_ = chain(spamCtx)
+	_ = chain(spamCtx)
+	_ = chain(spamCtx)
+	if len(spamCtx.sentMsgs) != 1 {
+		t.Fatalf("Expected exactly 1 unauthorized reply within cooldown, got %d (%v)", len(spamCtx.sentMsgs), spamCtx.sentMsgs)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestBot_RedactsBotTokenOnHTTPTransportError(t *testing.T) {
+	const secretToken = "987654:SECRET_API_TOKEN_DO_NOT_LEAK"
+	SetTestRoundTripper(&mockRoundTripper{
+		fn: func(r *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(r.URL.Path, "/getMe") {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"ok":true,"result":{"id":1,"is_bot":true,"first_name":"TestBot","username":"test_bot"}}`)),
+					Request:    r,
+				}, nil
+			}
+			return nil, fmt.Errorf("dial tcp failed for %s", r.URL.String())
+		},
+	})
+	defer SetTestRoundTripper(nil)
+
+	logger := &MockLogger{}
+	bot, err := NewBot(secretToken, "http://mock.telegram.local", "12345678", logger)
+	if err != nil {
+		t.Fatalf("Failed to init bot: %v", err)
+	}
+	defer func() { _ = bot.Stop() }()
+
+	bot.Broadcast("telemetry alert")
+
+	logger.mu.Lock()
+	errLogs := append([]string(nil), logger.errors...)
+	logger.mu.Unlock()
+
+	if len(errLogs) == 0 {
+		t.Fatal("Expected broadcast error to be logged")
+	}
+	for _, entry := range errLogs {
+		if strings.Contains(entry, secretToken) {
+			t.Fatalf("Plaintext Telegram bot token leaked in error log: %q", entry)
+		}
+		if !strings.Contains(entry, "[REDACTED_BOT_TOKEN]") {
+			t.Fatalf("Expected [REDACTED_BOT_TOKEN] marker in error log, got %q", entry)
+		}
+	}
+
+	wrapped := &url.Error{
+		Op:  "Post",
+		URL: "https://api.telegram.org/bot" + secretToken + "/sendMessage",
+		Err: errors.New("connection reset"),
+	}
+	sanitized := bot.RedactErr(wrapped)
+	if strings.Contains(sanitized, secretToken) || !strings.Contains(sanitized, "[REDACTED_BOT_TOKEN]") {
+		t.Fatalf("RedactErr failed to scrub url.Error token: %q", sanitized)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestBot_TelemetrySaturationAggregatesWarningsAndSlowDeliveryTimeout(t *testing.T) {
+	var gateClosed atomic.Bool
+	blockSend := make(chan struct{})
+	var getUpdatesDeadlineOK atomic.Bool
+
+	SetTestRequestTimeout(60 * time.Millisecond)
+	defer SetTestRequestTimeout(0)
+	SetTestRoundTripper(&mockRoundTripper{
+		fn: func(r *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(r.URL.Path, "/getMe") {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"ok":true,"result":{"id":1,"is_bot":true,"first_name":"TestBot","username":"test_bot"}}`)),
+					Request:    r,
+				}, nil
+			}
+			if strings.HasSuffix(r.URL.Path, "/getUpdates") {
+				if dl, ok := r.Context().Deadline(); ok && time.Until(dl) > 5*time.Second {
+					getUpdatesDeadlineOK.Store(true)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"ok":true,"result":[]}`)),
+					Request:    r,
+				}, nil
+			}
+			// Slow /sendMessage waits until context timeout or gate release
+			select {
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			case <-blockSend:
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"ok":true,"result":{"message_id":1}}`)),
+					Request:    r,
+				}, nil
+			}
+		},
+	})
+	defer SetTestRoundTripper(nil)
+
+	logger := &MockLogger{}
+	bot, err := NewBot("12345:TEST_TOKEN", "http://mock.telegram.local", "12345678", logger)
+	if err != nil {
+		t.Fatalf("Failed to init bot: %v", err)
+	}
+
+	// 1. Verify /getUpdates receives the long-poll deadline (~25s), not the 60ms unary timeout
+	if _, err := bot.B.Raw("getUpdates", nil); err != nil {
+		t.Fatalf("getUpdates request failed: %v", err)
+	}
+	if !getUpdatesDeadlineOK.Load() {
+		t.Fatal("Expected /getUpdates to preserve long-poll timeout headroom (>5s)")
+	}
+
+	// 2. Verify slow /sendMessage unblocks via the 60ms per-call request timeout rather than 60s
+	start := time.Now()
+	bot.Broadcast("slow-delivery-test")
+	if elapsed := time.Since(start); elapsed > 1*time.Second {
+		t.Fatalf("Broadcast blocked too long on slow Telegram API (%v)", elapsed)
+	}
+
+	// 3. Saturate telemetryChan (>256 messages) while delivery is blocked, then release & stop concurrently
+	var prodWg sync.WaitGroup
+	prodWg.Add(1)
+	go func() {
+		defer prodWg.Done()
+		for i := 0; i < 400; i++ {
+			bot.OnTelemetry(fmt.Sprintf("burst-%d", i))
+		}
+	}()
+	prodWg.Wait()
+
+	if gateClosed.CompareAndSwap(false, true) {
+		close(blockSend)
+	}
+
+	// Concurrent producer + Stop() must drain cleanly with zero panics or races
+	var stopRaceWg sync.WaitGroup
+	stopRaceWg.Add(1)
+	go func() {
+		defer stopRaceWg.Done()
+		for i := 0; i < 50; i++ {
+			bot.OnTelemetry(fmt.Sprintf("shutdown-msg-%d", i))
+		}
+	}()
+	_ = bot.Stop()
+	stopRaceWg.Wait()
+
+	logger.mu.Lock()
+	warnings := append([]string(nil), logger.warnings...)
+	logger.mu.Unlock()
+
+	overflowWarnings := 0
+	for _, w := range warnings {
+		if strings.Contains(w, "Telemetry queue full") {
+			overflowWarnings++
+		}
+	}
+	if overflowWarnings == 0 {
+		t.Fatal("Expected aggregated telemetry overflow warning when pushing 400 messages into 256-slot queue")
+	}
+	if overflowWarnings > 5 {
+		t.Fatalf("Expected throttled aggregated overflow warnings (<=5), got %d log spam entries", overflowWarnings)
 	}
 }

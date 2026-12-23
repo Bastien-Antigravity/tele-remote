@@ -7,8 +7,8 @@ package bot
 // Failure Policy: Reject + WARNING on unauthorized sender; Drop flooded updates after single cooldown alert.
 //
 // DATA FLOW:
-// 1. RateLimitMiddleware checks per-ConversationKey sliding-window quotas via Bot.Limiter.
-// 2. AuthMiddleware verifies incoming ChatID/Sender ID against Bot.Cfg.AuthorizedIDs.
+// 1. AuthMiddleware verifies incoming ChatID/Sender ID against Bot.Cfg.AuthorizedIDs (with isolated unauthorized-reply throttling).
+// 2. RateLimitMiddleware checks per-ConversationKey sliding-window quotas via Bot.Limiter for authorized operators.
 // 3. LoggingMiddleware audits message/callback metadata while redacting active PendingInputs.
 //
 // KEY PARAMETERS:
@@ -46,6 +46,10 @@ func (bot *Bot) AuthMiddleware() tb.MiddlewareFunc {
 	return func(next tb.HandlerFunc) tb.HandlerFunc {
 		return func(c tb.Context) error {
 			if !bot.IsAuthorized(c) {
+				convKey := GetConvKey(c)
+				if bot.Limiter != nil && !bot.Limiter.AllowUnauthorizedNotice(convKey) {
+					return nil
+				}
 				var chatID, userID int64
 				var username string
 				if c != nil && c.Chat() != nil {

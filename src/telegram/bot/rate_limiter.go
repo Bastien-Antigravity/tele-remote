@@ -35,6 +35,8 @@ const (
 	DefaultRateCooldown = 3 * time.Second
 	// MaxTrackedClients caps the in-memory rate limiter client map to prevent unbounded growth.
 	MaxTrackedClients = 4096
+	// maxTrackedUnauthClients caps the isolated unauthorized-sender cooldown map.
+	maxTrackedUnauthClients = 256
 )
 
 type clientBucket struct {
@@ -47,12 +49,13 @@ type clientBucket struct {
 
 // RateLimiter tracks recent activity per models.ConversationKey and enforces flood protection.
 type RateLimiter struct {
-	mu          sync.Mutex
-	maxRequests int
-	window      time.Duration
-	cooldown    time.Duration
-	clients     map[models.ConversationKey]*clientBucket
-	lastCleanup time.Time
+	mu              sync.Mutex
+	maxRequests     int
+	window          time.Duration
+	cooldown        time.Duration
+	clients         map[models.ConversationKey]*clientBucket
+	unauthCooldowns map[models.ConversationKey]time.Time
+	lastCleanup     time.Time
 }
 
 // -----------------------------------------------------------------------------
@@ -69,12 +72,61 @@ func NewRateLimiter(maxRequests int, window, cooldown time.Duration) *RateLimite
 		cooldown = DefaultRateCooldown
 	}
 	return &RateLimiter{
-		maxRequests: maxRequests,
-		window:      window,
-		cooldown:    cooldown,
-		clients:     make(map[models.ConversationKey]*clientBucket),
-		lastCleanup: time.Now(),
+		maxRequests:     maxRequests,
+		window:          window,
+		cooldown:        cooldown,
+		clients:         make(map[models.ConversationKey]*clientBucket),
+		unauthCooldowns: make(map[models.ConversationKey]time.Time),
+		lastCleanup:     time.Now(),
 	}
+}
+
+// -----------------------------------------------------------------------------
+
+// SetMaxRequests updates the sliding-window burst ceiling in-place without resetting client history.
+func (rl *RateLimiter) SetMaxRequests(limit int) {
+	if rl == nil || limit <= 0 {
+		return
+	}
+	rl.mu.Lock()
+	rl.maxRequests = limit
+	rl.mu.Unlock()
+}
+
+// -----------------------------------------------------------------------------
+
+// AllowUnauthorizedNotice enforces per-ConversationKey cooldown throttling for unauthorized
+// rejection notices without allocating sliding-window buckets in the authorized client map.
+func (rl *RateLimiter) AllowUnauthorizedNotice(key models.ConversationKey) bool {
+	if rl == nil {
+		return true
+	}
+
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+
+	now := time.Now()
+	if last, ok := rl.unauthCooldowns[key]; ok {
+		if now.Sub(last) < rl.cooldown {
+			return false
+		}
+		rl.unauthCooldowns[key] = now
+		return true
+	}
+
+	if len(rl.unauthCooldowns) >= maxTrackedUnauthClients {
+		for k, ts := range rl.unauthCooldowns {
+			if now.Sub(ts) >= rl.cooldown {
+				delete(rl.unauthCooldowns, k)
+			}
+		}
+		if len(rl.unauthCooldowns) >= maxTrackedUnauthClients {
+			clear(rl.unauthCooldowns)
+		}
+	}
+
+	rl.unauthCooldowns[key] = now
+	return true
 }
 
 // -----------------------------------------------------------------------------
@@ -109,25 +161,22 @@ func (rl *RateLimiter) Allow(key models.ConversationKey) (bool, bool) {
 	bucket, exists := rl.clients[key]
 	if !exists {
 		if len(rl.clients) >= MaxTrackedClients {
+			var oldestKey models.ConversationKey
+			var oldestTime time.Time
+			first := true
 			for k, b := range rl.clients {
 				if now.Sub(b.lastSeen) > 2*rl.window && now.Sub(b.lastWarning) > 2*rl.window {
 					delete(rl.clients, k)
+					continue
+				}
+				if first || b.lastSeen.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = b.lastSeen
+					first = false
 				}
 			}
-			if len(rl.clients) >= MaxTrackedClients {
-				var oldestKey models.ConversationKey
-				var oldestTime time.Time
-				first := true
-				for k, b := range rl.clients {
-					if first || b.lastSeen.Before(oldestTime) {
-						oldestKey = k
-						oldestTime = b.lastSeen
-						first = false
-					}
-				}
-				if !first {
-					delete(rl.clients, oldestKey)
-				}
+			if len(rl.clients) >= MaxTrackedClients && !first {
+				delete(rl.clients, oldestKey)
 			}
 		}
 		bucket = &clientBucket{

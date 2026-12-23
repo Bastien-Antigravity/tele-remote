@@ -75,6 +75,7 @@ type MockPublisher struct {
 	LastInput   string
 	Calls       int
 	Refreshes   int
+	Closed      int
 	PublishErr  error
 }
 
@@ -95,7 +96,12 @@ func (m *MockPublisher) RequestRefresh(ctx context.Context) error {
 	return nil
 }
 
-func (m *MockPublisher) Close() error { return nil }
+func (m *MockPublisher) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.Closed++
+	return nil
+}
 
 type fakeUIContext struct {
 	tb.Context
@@ -779,5 +785,80 @@ func TestHandleDynamicText_StaleButtonAfterRestartRestoresMainMenu(t *testing.T)
 	}
 	if len(staleCtx.sentMarkups[0].ReplyKeyboard) < 2 || staleCtx.sentMarkups[0].ReplyKeyboard[0][0].Text != "📂 Watchdog Agent" {
 		t.Fatalf("Expected restored Main Menu to contain '📂 Watchdog Agent', got %+v", staleCtx.sentMarkups[0].ReplyKeyboard)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestOnComponentConnected_SameClientIDClosesSupersededPublisher(t *testing.T) {
+	ms := newMockTelegramServer()
+	defer ms.Close()
+
+	bot, err := tele_bot.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
+	if err != nil {
+		t.Fatalf("Failed to init bot: %v", err)
+	}
+	defer func() { _ = bot.Stop() }()
+
+	clientID := "Config Server:127.0.0.1:1863"
+	pub1 := &MockPublisher{}
+	pub2 := &MockPublisher{}
+
+	OnComponentConnected(bot, clientID, "Config Server", `[{"label": "V1", "cmd_type": 99}]`, pub1)
+	// Same publisher mid-stream refresh must NOT close pub1
+	OnComponentConnected(bot, clientID, "Config Server", `[{"label": "V1b", "cmd_type": 99}]`, pub1)
+	if pub1.Closed != 0 {
+		t.Fatalf("Expected mid-stream refresh with same publisher not to close it, got Closed=%d", pub1.Closed)
+	}
+
+	// New stream reconnecting under the same clientID MUST close superseded pub1
+	OnComponentConnected(bot, clientID, "Config Server", `[{"label": "V2", "cmd_type": 99}]`, pub2)
+	if pub1.Closed != 1 {
+		t.Fatalf("Expected superseded publisher to be closed once on same-clientID reconnect, got Closed=%d", pub1.Closed)
+	}
+	if pub2.Closed != 0 {
+		t.Fatalf("Expected active publisher not to be closed, got Closed=%d", pub2.Closed)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestOnComponentConnected_StrictButtonAndCmdTypeValidation(t *testing.T) {
+	ms := newMockTelegramServer()
+	defer ms.Close()
+
+	bot, err := tele_bot.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
+	if err != nil {
+		t.Fatalf("Failed to init bot: %v", err)
+	}
+	defer func() { _ = bot.Stop() }()
+
+	clientID := "svc-strict"
+	validPub := &MockPublisher{}
+	OnComponentConnected(bot, clientID, "StrictSvc", `[{"label": "Valid", "cmd_type": 99, "payload": "ok"}]`, validPub)
+
+	invalidPayloads := []string{
+		`[{"label": "   ", "cmd_type": 1}]`,
+		`[{"label": "Bad\nLabel", "cmd_type": 1}]`,
+		`[{"buttons": ["not-an-object"]}]`,
+		`{"priority": 10, "rows": [123]}`,
+		`[{"label": "Neg", "cmd_type": -1}]`,
+		`[{"label": "Frac", "cmd_type": 1.5}]`,
+		`[{"label": "Overflow", "cmd_type": 9999999999}]`,
+		`[{"label": "BadPayload", "cmd_type": 1, "payload": 42}]`,
+		`[{"label": "BadSub", "menu": ["not-an-object"]}]`,
+	}
+
+	for _, bad := range invalidPayloads {
+		OnComponentConnected(bot, clientID, "StrictSvc", bad, &MockPublisher{})
+
+		bot.Mu.RLock()
+		menu := bot.DynamicMenus[clientID]
+		pub := bot.Publishers[clientID]
+		bot.Mu.RUnlock()
+
+		if menu == nil || menu.Revision != 1 || menu.Root.Rows[0].Buttons[0].Label != "Valid" || pub != validPub {
+			t.Fatalf("Invalid menu payload %s unexpectedly mutated existing valid session", bad)
+		}
 	}
 }

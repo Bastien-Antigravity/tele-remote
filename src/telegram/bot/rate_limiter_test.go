@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -108,4 +109,38 @@ func TestRateLimiter_MaxTrackedClientsEviction(t *testing.T) {
 	if count > MaxTrackedClients {
 		t.Fatalf("Expected len(rl.clients) <= %d, got %d", MaxTrackedClients, count)
 	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestRateLimiter_SetMaxRequestsConcurrentAndPreservesHistory(t *testing.T) {
+	rl := NewRateLimiter(5, time.Second, time.Second)
+	key := models.ConversationKey{ChatID: 42, UserID: 42}
+
+	for i := 0; i < 3; i++ {
+		if allowed, _ := rl.Allow(key); !allowed {
+			t.Fatalf("expected request %d to be allowed", i+1)
+		}
+	}
+
+	// Lowering the limit in-place must preserve the 3 existing timestamps and immediately throttle the 4th request.
+	rl.SetMaxRequests(3)
+	if allowed, _ := rl.Allow(key); allowed {
+		t.Fatal("expected 4th request to be throttled after lowering maxRequests to 3 with preserved history")
+	}
+
+	// Concurrent SetMaxRequests and Allow calls must be completely race-free.
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			k := models.ConversationKey{ChatID: int64(100 + id), UserID: int64(100 + id)}
+			for i := 0; i < 100; i++ {
+				rl.SetMaxRequests(5 + (i % 15))
+				rl.Allow(k)
+			}
+		}(g)
+	}
+	wg.Wait()
 }

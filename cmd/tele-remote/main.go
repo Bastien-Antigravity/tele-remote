@@ -51,7 +51,7 @@ func main() {
 
 	ctrl.RegisterLifecycle(lm)
 
-	_ = toolbox_spec.PublishWithLifecycle(appConfig, log, lm, "tele_remote", toolbox_spec.ServiceSpec{
+	if err := toolbox_spec.PublishWithLifecycle(appConfig, log, lm, "tele_remote", toolbox_spec.ServiceSpec{
 		Name:        "Tele Remote",
 		Tag:         "tele-remote",
 		URL:         toolbox_spec.ResolveMFEURL(appConfig, fmt.Sprintf("http://%s", ctrl.GRPCAddr())),
@@ -65,7 +65,11 @@ func main() {
 		Framing:     fmt.Sprintf("Port %d gRPC Stream", ctrl.BindPort()),
 		DocLink:     "obsidian-brain/06-Microservices/Tele-Remote-Hub.md",
 		Contracts:   ctrl.Contracts(),
-	})
+	}); err != nil {
+		log.Critical("Failed to publish Tele-Remote ServiceSpec: %v", err)
+		_ = ctrl.Close()
+		os.Exit(1)
+	}
 
 	ctrl.Start(ctx, cancel)
 

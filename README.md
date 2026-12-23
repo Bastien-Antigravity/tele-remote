@@ -75,7 +75,7 @@ go build -o bin/tele-remote ./cmd/tele-remote
 
 ## Available Telegram Commands
 
-All routes enforce sliding-window rate limiting (`RateLimitMiddleware`), strict sender authorization (`AuthMiddleware`, preventing unauthorized users in authorized group chats), and pending-input log redaction (`LoggingMiddleware`). When an authorized user sends `/start` or `/menu` to the Bot, it replies with an interactive Reply Keyboard:
+All routes enforce strict sender authorization (`AuthMiddleware`, preventing unauthorized users in authorized group chats from issuing commands or exhausting operator rate-limit buckets), sliding-window rate limiting (`RateLimitMiddleware`), and pending-input log redaction (`LoggingMiddleware`). When an authorized user sends `/start` or `/menu` to the Bot, it replies with an interactive Reply Keyboard:
 
 * **🆘 power off !** : Requests 2-step confirmation (`✅ CONFIRM POWER OFF` / `❌ Cancel`) before broadcasting `BotCommand.POWER_OFF` in parallel across all connected components with per-component delivery reporting.
 * **📂 / ⚙️ [Component Name]** : Interactive control menus provided dynamically by the microservices themselves, ordered by OpenMFE priority.

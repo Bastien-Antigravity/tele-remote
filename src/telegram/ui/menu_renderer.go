@@ -208,7 +208,7 @@ func PushMainMenuToAdmins(bot *tele_bot.Bot) {
 	for _, id := range bot.Cfg.BroadcastIDs {
 		chat := &tb.Chat{ID: id}
 		if _, err := bot.B.Send(chat, caption, markup); err != nil {
-			bot.Log.Warning("UI : Failed to push main menu keyboard to chat %s: %v", tele_bot.MaskChatID(id), err)
+			bot.Log.Warning("UI : Failed to push main menu keyboard to chat %s: %s", tele_bot.MaskChatID(id), bot.RedactErr(err))
 		}
 	}
 }

@@ -8,8 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/Bastien-Antigravity/tele-remote/src/models"
 	tele_bot "github.com/Bastien-Antigravity/tele-remote/src/telegram/bot"
 
 	toolbox_config "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
@@ -36,14 +39,25 @@ func (m *mockCtrlRoundTripper) RoundTrip(r *http.Request) (*http.Response, error
 
 type mockCtrlLogger struct {
 	unilog_interfaces.Logger
+	mu     sync.Mutex
+	infos  []string
+	errors []string
 }
 
-func (m *mockCtrlLogger) Debug(f string, a ...any)    {}
-func (m *mockCtrlLogger) Info(f string, a ...any)     {}
-func (m *mockCtrlLogger) Logon(f string, a ...any)    {}
-func (m *mockCtrlLogger) Logout(f string, a ...any)   {}
-func (m *mockCtrlLogger) Warning(f string, a ...any)  {}
-func (m *mockCtrlLogger) Error(f string, a ...any)    {}
+func (m *mockCtrlLogger) Debug(f string, a ...any) {}
+func (m *mockCtrlLogger) Info(f string, a ...any) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.infos = append(m.infos, fmt.Sprintf(f, a...))
+}
+func (m *mockCtrlLogger) Logon(f string, a ...any)   {}
+func (m *mockCtrlLogger) Logout(f string, a ...any)  {}
+func (m *mockCtrlLogger) Warning(f string, a ...any) {}
+func (m *mockCtrlLogger) Error(f string, a ...any) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.errors = append(m.errors, fmt.Sprintf(f, a...))
+}
 func (m *mockCtrlLogger) Critical(f string, a ...any) {}
 
 func allocateFreePort(t *testing.T) int {
@@ -130,5 +144,164 @@ capabilities:
 	}
 	if len(ctrl.Contracts()) != 2 {
 		t.Fatalf("expected 2 exchange contracts, got %d", len(ctrl.Contracts()))
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestNewController_FailClosedOnInsecureRemoteBind(t *testing.T) {
+	tele_bot.SetTestRoundTripper(&mockCtrlRoundTripper{})
+	defer tele_bot.SetTestRoundTripper(nil)
+
+	t.Setenv("DOCKER_ENV", "false")
+	t.Setenv("BASTIEN_TLS_MODE", "")
+
+	// 1. Non-loopback bind without TLS or auth_token must fail closed
+	port := allocateFreePort(t)
+	insecureCfg := writeTestConfigYAML(t, fmt.Sprintf(`common:
+  name: tele-remote
+capabilities:
+  tele_remote:
+    ip: 192.168.1.50
+    port: "%d"
+    token: "12345:TEST_TOKEN"
+    chat_id: "12345678"
+    url: "http://mock.telegram.local"
+    tls_enabled: false
+    tls_mode: "auto"
+`, port))
+
+	if _, err := NewController(insecureCfg, &mockCtrlLogger{}); err == nil {
+		t.Fatal("expected NewController to fail closed on insecure non-loopback bind")
+	} else if !strings.Contains(err.Error(), "insecure non-loopback bind") {
+		t.Fatalf("unexpected error for insecure remote bind: %v", err)
+	}
+
+	// 2. Non-loopback bind (0.0.0.0) WITH auth_token succeeds, and live reload removing auth_token is rejected
+	securedCfg := writeTestConfigYAML(t, fmt.Sprintf(`common:
+  name: tele-remote
+capabilities:
+  tele_remote:
+    ip: 0.0.0.0
+    port: "%d"
+    token: "12345:TEST_TOKEN"
+    chat_id: "12345678"
+    url: "http://mock.telegram.local"
+    tls_enabled: false
+    tls_mode: "auto"
+    auth_token: "fleet-remote-token"
+`, port))
+
+	logger := &mockCtrlLogger{}
+	ctrl, err := NewController(securedCfg, logger)
+	if err != nil {
+		t.Fatalf("expected NewController with auth_token on 0.0.0.0 to succeed, got: %v", err)
+	}
+	t.Cleanup(func() { _ = ctrl.Close() })
+
+	securedCfg.Config.ReplaceLive(map[string]map[string]string{
+		"tele_remote": {
+			"auth_token":  "",
+			"tls_enabled": "false",
+			"tls_mode":    "auto",
+		},
+	})
+	ctrl.handleLiveConfUpdate(nil)
+
+	logger.mu.Lock()
+	errs := append([]string(nil), logger.errors...)
+	logger.mu.Unlock()
+
+	foundRejection := false
+	for _, e := range errs {
+		if strings.Contains(e, "Live security reload rejected") {
+			foundRejection = true
+			break
+		}
+	}
+	if !foundRejection {
+		t.Fatalf("expected live insecure downgrade to be rejected with ERROR log, got: %v", errs)
+	}
+
+	// 3. Docker mode: loopback public_ip (127.0.0.2) allows 0.0.0.0 container bind; remote public_ip fails closed
+	t.Setenv("DOCKER_ENV", "true")
+	dockerLocalCfg := writeTestConfigYAML(t, `common:
+  name: tele-remote
+  public_ip: 127.0.0.2
+capabilities:
+  tele_remote:
+    ip: 0.0.0.0
+    port: "1863"
+`)
+	if err := validateRemoteTransportSecurity("0.0.0.0", buildTLSPolicy(dockerLocalCfg, models.TeleRemoteCap{}), "", dockerLocalCfg); err != nil {
+		t.Fatalf("expected loopback-isolated Docker bind (public_ip=127.0.0.2) to be allowed, got: %v", err)
+	}
+
+	dockerRemoteCfg := writeTestConfigYAML(t, `common:
+  name: tele-remote
+  public_ip: 192.168.1.50
+capabilities:
+  tele_remote:
+    ip: 0.0.0.0
+    port: "1863"
+`)
+	if err := validateRemoteTransportSecurity("0.0.0.0", buildTLSPolicy(dockerRemoteCfg, models.TeleRemoteCap{}), "", dockerRemoteCfg); err == nil {
+		t.Fatal("expected remotely exposed Docker bind (public_ip=192.168.1.50) without TLS or auth_token to fail closed")
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestController_LifecycleStopsIngressBeforeBot(t *testing.T) {
+	tele_bot.SetTestRoundTripper(&mockCtrlRoundTripper{})
+	defer tele_bot.SetTestRoundTripper(nil)
+
+	port := allocateFreePort(t)
+	cfg := writeTestConfigYAML(t, fmt.Sprintf(`common:
+  name: tele-remote
+capabilities:
+  tele_remote:
+    ip: 127.0.0.1
+    port: "%d"
+    token: "12345:TEST_TOKEN"
+    chat_id: "12345678"
+    url: "http://mock.telegram.local"
+`, port))
+
+	logger := &mockCtrlLogger{}
+	ctrl, err := NewController(cfg, logger)
+	if err != nil {
+		t.Fatalf("NewController failed: %v", err)
+	}
+
+	lm := toolbox_lifecycle.NewManagerWithLogger(logger)
+	ctrl.RegisterLifecycle(lm)
+	lm.ExecuteCleanups()
+
+	if !ctrl.bot.IsStopped() {
+		t.Fatal("expected Telegram bot to be stopped after lifecycle ExecuteCleanups")
+	}
+
+	// Listener must be closed
+	if conn, dialErr := net.DialTimeout("tcp", ctrl.GRPCAddr(), 100*time.Millisecond); dialErr == nil {
+		_ = conn.Close()
+		t.Fatal("expected gRPC listener to be closed after lifecycle cleanup")
+	}
+
+	logger.mu.Lock()
+	infos := append([]string(nil), logger.infos...)
+	logger.mu.Unlock()
+
+	grpcIdx, botIdx := -1, -1
+	for i, line := range infos {
+		if grpcIdx == -1 && strings.Contains(line, "gRPC_Subscriber") {
+			grpcIdx = i
+		}
+		if botIdx == -1 && strings.Contains(line, "Telegram_Bot") {
+			botIdx = i
+		}
+	}
+	if grpcIdx == -1 || botIdx == -1 || grpcIdx >= botIdx {
+		t.Fatalf("expected gRPC_Subscriber to stop before Telegram_Bot in LIFO order (grpcIdx=%d, botIdx=%d, logs=%v)", grpcIdx, botIdx, infos)
 	}
 }

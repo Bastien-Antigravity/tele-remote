@@ -583,3 +583,54 @@ func TestGrpcSubscriber_OptionAMTLSAndRuntimeUpdate(t *testing.T) {
 		t.Fatalf("expected preserved strict mTLS handshake to succeed after failed reload, got: %v", err)
 	}
 }
+
+// -----------------------------------------------------------------------------
+
+func TestConnect_RejectsMalformedRegistrationFields(t *testing.T) {
+	sub := NewGrpcSubscriber(&mockLogger{}, "127.0.0.1", 0)
+	cases := []struct {
+		name string
+		msg  *grpc_control.ComponentMessage
+	}{
+		{
+			name: "newline in component name",
+			msg: &grpc_control.ComponentMessage{
+				ComponentName: "svc\ninjected",
+				Host:          "127.0.0.1",
+				Port:          8080,
+				Payload:       &grpc_control.ComponentMessage_Registration{Registration: &grpc_control.Registration{MenuJson: "{}"}},
+			},
+		},
+		{
+			name: "control char in host",
+			msg: &grpc_control.ComponentMessage{
+				ComponentName: "svc-ok",
+				Host:          "127.0.0.1\r\n",
+				Port:          8080,
+				Payload:       &grpc_control.ComponentMessage_Registration{Registration: &grpc_control.Registration{MenuJson: "{}"}},
+			},
+		},
+		{
+			name: "oversized host",
+			msg: &grpc_control.ComponentMessage{
+				ComponentName: "svc-ok",
+				Host:          strings.Repeat("a", 256),
+				Port:          8080,
+				Payload:       &grpc_control.ComponentMessage_Registration{Registration: &grpc_control.Registration{MenuJson: "{}"}},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := &mockConnectStream{
+				ctx:     context.Background(),
+				recvSeq: []*grpc_control.ComponentMessage{tc.msg},
+			}
+			err := sub.Connect(stream)
+			if status.Code(err) != codes.PermissionDenied {
+				t.Fatalf("expected codes.PermissionDenied for %s, got %v (%v)", tc.name, status.Code(err), err)
+			}
+		})
+	}
+}

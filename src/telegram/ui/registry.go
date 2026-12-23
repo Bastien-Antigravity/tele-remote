@@ -20,10 +20,12 @@ package ui
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Bastien-Antigravity/tele-remote/src/interfaces"
 	"github.com/Bastien-Antigravity/tele-remote/src/models"
@@ -36,6 +38,17 @@ const (
 	maxMenuJSONBytes = 65536
 	maxMenuDepth     = 8
 )
+
+// -----------------------------------------------------------------------------
+
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
 
 // -----------------------------------------------------------------------------
 
@@ -145,14 +158,24 @@ func OnComponentConnected(bot *tele_bot.Bot, clientID, componentName, menuJSON s
 			return
 		}
 		for _, key := range []string{"rows", "menu", "buttons"} {
-			if arr, ok := wrapperMap[key].([]interface{}); ok {
-				for _, elem := range arr {
-					if itemMap, ok := elem.(map[string]interface{}); ok {
-						rawItems = append(rawItems, itemMap)
-					}
-				}
-				break
+			rawVal, exists := wrapperMap[key]
+			if !exists || rawVal == nil {
+				continue
 			}
+			arr, ok := rawVal.([]interface{})
+			if !ok {
+				bot.Log.Error("UI : Invalid component menu JSON field '%s': expected array (id=%s)", key, clientID)
+				return
+			}
+			for _, elem := range arr {
+				itemMap, ok := elem.(map[string]interface{})
+				if !ok || itemMap == nil {
+					bot.Log.Error("UI : Invalid component menu JSON row entry in '%s': expected object (id=%s)", key, clientID)
+					return
+				}
+				rawItems = append(rawItems, itemMap)
+			}
+			break
 		}
 	} else {
 		if err := json.Unmarshal([]byte(trimmedJSON), &rawItems); err != nil {
@@ -167,19 +190,24 @@ func OnComponentConnected(bot *tele_bot.Bot, clientID, componentName, menuJSON s
 	}
 
 	startIdx := 0
-	if compPriority <= 0 && len(rawItems) > 0 {
+	if compPriority <= 0 && len(rawItems) > 0 && rawItems[0] != nil {
 		first := rawItems[0]
-		labelVal, _ := first["label"].(string)
-		btnsVal, hasBtns := first["buttons"].([]interface{})
-		menuVal, hasMenu := first["menu"].([]interface{})
-		isMetadataOnly := strings.TrimSpace(labelVal) == "" && (!hasBtns || len(btnsVal) == 0) && (!hasMenu || len(menuVal) == 0)
+		_, hasLabel := first["label"]
+		_, hasCmdType := first["cmd_type"]
+		_, hasPayload := first["payload"]
+		_, hasInputPrompt := first["input_prompt"]
+		_, hasBtns := first["buttons"]
+		_, hasMenu := first["menu"]
 
 		if rawCP, hasCP := first["component_priority"]; hasCP {
 			compPriority = extractNumericOrder(map[string]interface{}{"priority": rawCP})
 		}
+
+		metaOrder := extractNumericOrder(first)
+		isMetadataOnly := !hasLabel && !hasCmdType && !hasPayload && !hasInputPrompt && !hasBtns && !hasMenu && (compPriority > 0 || metaOrder > 0)
 		if isMetadataOnly {
 			if compPriority <= 0 {
-				compPriority = extractNumericOrder(first)
+				compPriority = metaOrder
 			}
 			startIdx = 1
 		}
@@ -194,6 +222,10 @@ func OnComponentConnected(bot *tele_bot.Bot, clientID, componentName, menuJSON s
 	}
 
 	for _, item := range rawItems[startIdx:] {
+		if item == nil {
+			bot.Log.Error("UI : Failed to parse component menu tree (id=%s, err=nil row object)", clientID)
+			return
+		}
 		row, err := parseMenuRow(item, 0)
 		if err != nil {
 			bot.Log.Error("UI : Failed to parse component menu tree (id=%s, err=%v)", clientID, err)
@@ -222,6 +254,9 @@ func OnComponentConnected(bot *tele_bot.Bot, clientID, componentName, menuJSON s
 		if !existing.RegisteredAt.IsZero() {
 			registeredAt = existing.RegisteredAt
 		}
+	}
+	if existingPub, hasExistingPub := bot.Publishers[clientID]; hasExistingPub && existingPub != nil && existingPub != pub {
+		_ = existingPub.Close()
 	}
 
 	// Clean up old sessions with the same name to prevent duplicates
@@ -282,19 +317,28 @@ func parseMenuRow(data map[string]interface{}, depth int) (models.CommandRow, er
 	if depth > maxMenuDepth {
 		return models.CommandRow{}, fmt.Errorf("menu recursion depth exceeds limit of %d", maxMenuDepth)
 	}
+	if data == nil {
+		return models.CommandRow{}, fmt.Errorf("menu row must be a JSON object")
+	}
 	row := models.CommandRow{
 		Order:   extractNumericOrder(data),
 		Buttons: []models.CommandButton{},
 	}
-	if btns, ok := data["buttons"].([]interface{}); ok {
+	if rawBtns, exists := data["buttons"]; exists && rawBtns != nil {
+		btns, ok := rawBtns.([]interface{})
+		if !ok {
+			return models.CommandRow{}, fmt.Errorf("invalid buttons field: expected JSON array")
+		}
 		for _, b := range btns {
-			if bMap, ok := b.(map[string]interface{}); ok {
-				btn, err := parseButton(bMap, depth)
-				if err != nil {
-					return models.CommandRow{}, err
-				}
-				row.Buttons = append(row.Buttons, btn)
+			bMap, ok := b.(map[string]interface{})
+			if !ok || bMap == nil {
+				return models.CommandRow{}, fmt.Errorf("invalid button definition: expected JSON object")
 			}
+			btn, err := parseButton(bMap, depth)
+			if err != nil {
+				return models.CommandRow{}, err
+			}
+			row.Buttons = append(row.Buttons, btn)
 		}
 	} else {
 		btn, err := parseButton(data, depth)
@@ -313,20 +357,33 @@ func parseButton(data map[string]interface{}, depth int) (models.CommandButton, 
 	if depth > maxMenuDepth {
 		return models.CommandButton{}, fmt.Errorf("menu recursion depth exceeds limit of %d", maxMenuDepth)
 	}
-	label, _ := data["label"].(string)
+	rawLabel, hasLabel := data["label"].(string)
+	if !hasLabel || strings.TrimSpace(rawLabel) == "" {
+		return models.CommandButton{}, fmt.Errorf("menu button label must be a non-empty string")
+	}
+	if hasControlChars(rawLabel) {
+		return models.CommandButton{}, fmt.Errorf("menu button label must not contain control characters")
+	}
+	label := rawLabel
 	order := extractNumericOrder(data)
 
-	if sub, ok := data["menu"].([]interface{}); ok {
+	if rawSub, hasSub := data["menu"]; hasSub && rawSub != nil {
+		sub, ok := rawSub.([]interface{})
+		if !ok {
+			return models.CommandButton{}, fmt.Errorf("invalid submenu field for button %q: expected JSON array", label)
+		}
 		subMenu := &models.CommandMenu{Title: label, Rows: []models.CommandRow{}}
 		for _, s := range sub {
-			if sMap, ok := s.(map[string]interface{}); ok {
-				subRow, err := parseMenuRow(sMap, depth+1)
-				if err != nil {
-					return models.CommandButton{}, err
-				}
-				if len(subRow.Buttons) > 0 {
-					subMenu.Rows = append(subMenu.Rows, subRow)
-				}
+			sMap, ok := s.(map[string]interface{})
+			if !ok || sMap == nil {
+				return models.CommandButton{}, fmt.Errorf("invalid submenu entry for button %q: expected JSON object", label)
+			}
+			subRow, err := parseMenuRow(sMap, depth+1)
+			if err != nil {
+				return models.CommandButton{}, err
+			}
+			if len(subRow.Buttons) > 0 {
+				subMenu.Rows = append(subMenu.Rows, subRow)
 			}
 		}
 		sortByOrder(subMenu.Rows, func(r models.CommandRow) int { return r.Order })
@@ -334,15 +391,27 @@ func parseButton(data map[string]interface{}, depth int) (models.CommandButton, 
 	}
 
 	cmdType := int32(0)
-	if val, ok := data["cmd_type"].(float64); ok {
+	if rawCmd, exists := data["cmd_type"]; exists && rawCmd != nil {
+		val, ok := rawCmd.(float64)
+		if !ok || math.IsNaN(val) || math.IsInf(val, 0) || math.Trunc(val) != val || val < 0 || val > math.MaxInt32 {
+			return models.CommandButton{}, fmt.Errorf("invalid cmd_type for button %q: must be an integer in [0, %d]", label, math.MaxInt32)
+		}
 		cmdType = int32(val)
 	}
 	payload := ""
-	if p, ok := data["payload"].(string); ok {
+	if rawPayload, exists := data["payload"]; exists && rawPayload != nil {
+		p, ok := rawPayload.(string)
+		if !ok {
+			return models.CommandButton{}, fmt.Errorf("invalid payload for button %q: expected string", label)
+		}
 		payload = p
 	}
 	inputPrompt := ""
-	if ip, ok := data["input_prompt"].(string); ok {
+	if rawPrompt, exists := data["input_prompt"]; exists && rawPrompt != nil {
+		ip, ok := rawPrompt.(string)
+		if !ok {
+			return models.CommandButton{}, fmt.Errorf("invalid input_prompt for button %q: expected string", label)
+		}
 		inputPrompt = ip
 	}
 
