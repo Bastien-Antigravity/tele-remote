@@ -839,7 +839,9 @@ func TestOnComponentConnected_StrictButtonAndCmdTypeValidation(t *testing.T) {
 
 	invalidPayloads := []string{
 		`[{"label": "   ", "cmd_type": 1}]`,
-		`[{"label": "Bad\nLabel", "cmd_type": 1}]`,
+		`[{"label": "\n\t\r", "cmd_type": 1}]`,
+		`[{"label": "Bad\u0000Label", "cmd_type": 1}]`,
+		`[{"label": "Bad\u001bLabel", "cmd_type": 1}]`,
 		`[{"buttons": ["not-an-object"]}]`,
 		`{"priority": 10, "rows": [123]}`,
 		`[{"label": "Neg", "cmd_type": -1}]`,
@@ -860,5 +862,39 @@ func TestOnComponentConnected_StrictButtonAndCmdTypeValidation(t *testing.T) {
 		if menu == nil || menu.Revision != 1 || menu.Root.Rows[0].Buttons[0].Label != "Valid" || pub != validPub {
 			t.Fatalf("Invalid menu payload %s unexpectedly mutated existing valid session", bad)
 		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestOnComponentConnected_NormalizesMultilineConfigValueButtonLabels(t *testing.T) {
+	ms := newMockTelegramServer()
+	defer ms.Close()
+
+	bot, err := tele_bot.NewBot("12345:TEST_TOKEN", ms.URL, "12345678", &MockLogger{})
+	if err != nil {
+		t.Fatalf("Failed to init bot: %v", err)
+	}
+	defer func() { _ = bot.Stop() }()
+
+	rawValue := "Value: -----BEGIN PUBLIC KEY-----\nMIIBIj\tkey\n-----END PUBLIC KEY-----"
+	menuJSON := `[{"label": "Value: -----BEGIN PUBLIC KEY-----\nMIIBIj\tkey\n-----END PUBLIC KEY-----", "cmd_type": 99, "payload": "Value: -----BEGIN PUBLIC KEY-----\nMIIBIj\tkey\n-----END PUBLIC KEY-----"}]`
+
+	OnComponentConnected(bot, "RAG Engine:127.0.0.1:1863", "RAG Engine", menuJSON, &MockPublisher{})
+
+	bot.Mu.RLock()
+	menu := bot.DynamicMenus["RAG Engine:127.0.0.1:1863"]
+	bot.Mu.RUnlock()
+
+	if menu == nil || len(menu.Root.Rows) != 1 || len(menu.Root.Rows[0].Buttons) != 1 {
+		t.Fatalf("Expected multiline config value button menu to register cleanly, got %+v", menu)
+	}
+	btn := menu.Root.Rows[0].Buttons[0]
+	expectedLabel := "Value: -----BEGIN PUBLIC KEY----- MIIBIj key -----END PUBLIC KEY-----"
+	if btn.Label != expectedLabel {
+		t.Fatalf("Expected normalized single-line button label %q, got %q", expectedLabel, btn.Label)
+	}
+	if btn.Payload != rawValue {
+		t.Fatalf("Expected original payload %q to be preserved, got %q", rawValue, btn.Payload)
 	}
 }

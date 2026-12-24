@@ -41,9 +41,11 @@ const (
 
 // -----------------------------------------------------------------------------
 
-func hasControlChars(s string) bool {
+var buttonLabelWhitespaceReplacer = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ", "\t", " ")
+
+func hasBinaryControlChars(s string) bool {
 	for _, r := range s {
-		if unicode.IsControl(r) {
+		if unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t' {
 			return true
 		}
 	}
@@ -358,13 +360,16 @@ func parseButton(data map[string]interface{}, depth int) (models.CommandButton, 
 		return models.CommandButton{}, fmt.Errorf("menu recursion depth exceeds limit of %d", maxMenuDepth)
 	}
 	rawLabel, hasLabel := data["label"].(string)
-	if !hasLabel || strings.TrimSpace(rawLabel) == "" {
+	if !hasLabel {
 		return models.CommandButton{}, fmt.Errorf("menu button label must be a non-empty string")
 	}
-	if hasControlChars(rawLabel) {
+	if hasBinaryControlChars(rawLabel) {
 		return models.CommandButton{}, fmt.Errorf("menu button label must not contain control characters")
 	}
-	label := rawLabel
+	label := buttonLabelWhitespaceReplacer.Replace(rawLabel)
+	if strings.TrimSpace(label) == "" {
+		return models.CommandButton{}, fmt.Errorf("menu button label must be a non-empty string")
+	}
 	order := extractNumericOrder(data)
 
 	if rawSub, hasSub := data["menu"]; hasSub && rawSub != nil {
