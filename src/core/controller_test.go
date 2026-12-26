@@ -305,3 +305,111 @@ capabilities:
 		t.Fatalf("expected gRPC_Subscriber to stop before Telegram_Bot in LIFO order (grpcIdx=%d, botIdx=%d, logs=%v)", grpcIdx, botIdx, infos)
 	}
 }
+
+// -----------------------------------------------------------------------------
+
+func TestNewController_DockerSliceStringBurstLimit(t *testing.T) {
+	tele_bot.SetTestRoundTripper(&mockCtrlRoundTripper{})
+	defer tele_bot.SetTestRoundTripper(nil)
+
+	t.Setenv("TR_BURST_LIMIT", "")
+	port := allocateFreePort(t)
+	cfg := writeTestConfigYAML(t, fmt.Sprintf(`common:
+  name: tele-remote
+capabilities:
+  tele_remote:
+    ip: 127.0.0.1
+    port: "%d"
+    token: "12345:TEST_TOKEN"
+    chat_id: "12345678"
+    url: "http://mock.telegram.local"
+    burst_limit: ${TR_BURST_LIMIT:-60}
+    tls_enabled: ${TR_TLS_ENABLED:-false}
+    tls_mode: ${TR_TLS_MODE:-auto}
+`, port))
+
+	var cap models.TeleRemoteCap
+	if err := cfg.Config.GetCapability("tele_remote", &cap); err != nil {
+		t.Fatalf("expected GetCapability with YAML string burst_limit to succeed, got: %v", err)
+	}
+	if cap.BurstLimit != 60 {
+		t.Fatalf("expected parsed BurstLimit=60, got %d", cap.BurstLimit)
+	}
+
+	ctrl, err := NewController(cfg, &mockCtrlLogger{})
+	if err != nil {
+		t.Fatalf("expected NewController with Docker-style burst_limit to succeed, got: %v", err)
+	}
+	t.Cleanup(func() { _ = ctrl.Close() })
+
+	// Adversarial: malformed non-numeric burst_limit must fail fast on the cold path
+	badPort := allocateFreePort(t)
+	badCfg := writeTestConfigYAML(t, fmt.Sprintf(`common:
+  name: tele-remote
+capabilities:
+  tele_remote:
+    ip: 127.0.0.1
+    port: "%d"
+    token: "12345:TEST_TOKEN"
+    chat_id: "12345678"
+    url: "http://mock.telegram.local"
+    burst_limit: "not-a-number"
+`, badPort))
+	if _, err := NewController(badCfg, &mockCtrlLogger{}); err == nil {
+		t.Fatal("expected NewController to fail fast on malformed burst_limit string")
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestNewController_PollingDisabledSkipsTelegramPolling(t *testing.T) {
+	tele_bot.SetTestRoundTripper(&mockCtrlRoundTripper{})
+	defer tele_bot.SetTestRoundTripper(nil)
+
+	t.Run("PollingDisabledViaStringFalse", func(t *testing.T) {
+		port := allocateFreePort(t)
+		cfg := writeTestConfigYAML(t, fmt.Sprintf(`common:
+  name: tele-remote
+capabilities:
+  tele_remote:
+    ip: 127.0.0.1
+    port: "%d"
+    token: "12345:TEST_TOKEN"
+    chat_id: "12345678"
+    url: "http://mock.telegram.local"
+    polling_enabled: "false"
+`, port))
+		ctrl, err := NewController(cfg, &mockCtrlLogger{})
+		if err != nil {
+			t.Fatalf("NewController failed: %v", err)
+		}
+		t.Cleanup(func() { _ = ctrl.Close() })
+		if ctrl.PollingEnabled() {
+			t.Fatal("expected PollingEnabled() == false when polling_enabled is 'false'")
+		}
+	})
+
+	t.Run("PollingEnabledExplicitlyAndByDefault", func(t *testing.T) {
+		for _, field := range []string{"    polling_enabled: \"true\"\n", ""} {
+			port := allocateFreePort(t)
+			cfg := writeTestConfigYAML(t, fmt.Sprintf(`common:
+  name: tele-remote
+capabilities:
+  tele_remote:
+    ip: 127.0.0.1
+    port: "%d"
+    token: "12345:TEST_TOKEN"
+    chat_id: "12345678"
+    url: "http://mock.telegram.local"
+%s`, port, field))
+			ctrl, err := NewController(cfg, &mockCtrlLogger{})
+			if err != nil {
+				t.Fatalf("NewController failed: %v", err)
+			}
+			t.Cleanup(func() { _ = ctrl.Close() })
+			if !ctrl.PollingEnabled() {
+				t.Fatalf("expected PollingEnabled() == true for field %q", field)
+			}
+		}
+	})
+}

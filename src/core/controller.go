@@ -56,6 +56,7 @@ type Controller struct {
 	grpcAddr         string
 	botURL           string
 	bindPort         int
+	pollingEnabled   bool
 	initialMenuPush  sync.Once
 	menuTimerMu      sync.Mutex
 	initialMenuTimer *time.Timer
@@ -221,14 +222,15 @@ func NewController(appConfig *toolbox_config.AppConfig, log unilog_ifaces.Logger
 	}
 
 	ctrl := &Controller{
-		appConfig: appConfig,
-		log:       log,
-		bot:       bot,
-		grpcSub:   grpcSub,
-		bindIP:    bindIP,
-		grpcAddr:  grpcAddr,
-		botURL:    botURL,
-		bindPort:  bindPort,
+		appConfig:      appConfig,
+		log:            log,
+		bot:            bot,
+		grpcSub:        grpcSub,
+		bindIP:         bindIP,
+		grpcAddr:       grpcAddr,
+		botURL:         botURL,
+		bindPort:       bindPort,
+		pollingEnabled: models.ParseCapBoolDefaultTrue(tr.PollingEnabled),
 	}
 
 	appConfig.OnLiveConfUpdate(ctrl.handleLiveConfUpdate)
@@ -291,6 +293,13 @@ func (c *Controller) BindPort() int {
 
 // -----------------------------------------------------------------------------
 
+// PollingEnabled reports whether Telegram getUpdates long-polling is enabled.
+func (c *Controller) PollingEnabled() bool {
+	return c.pollingEnabled
+}
+
+// -----------------------------------------------------------------------------
+
 // Contracts returns Tele-Remote's ExchangeContract metadata for ServiceSpec registration.
 func (c *Controller) Contracts() []toolbox_spec.ExchangeContract {
 	return contracts.BuildExchangeContracts(c.grpcAddr, c.botURL, c.bindPort)
@@ -336,21 +345,23 @@ func (c *Controller) RegisterLifecycle(lm *toolbox_lifecycle.Manager) {
 
 // -----------------------------------------------------------------------------
 
-// Start launches the gRPC subscriber serve loop and Telegram bot polling goroutines.
+// Start launches the gRPC subscriber serve loop and (when enabled) Telegram bot polling goroutines.
 func (c *Controller) Start(ctx context.Context, cancel context.CancelFunc) {
 	botCallbacks := tele_interfaces.SubscriberCallbacks{
 		OnTelemetry: c.bot.OnTelemetry,
 		OnRegistration: func(clientID, componentName, menuJSON string, pub tele_interfaces.Publisher) {
 			ui.OnComponentConnected(c.bot, clientID, componentName, menuJSON, pub)
-			c.initialMenuPush.Do(func() {
-				c.menuTimerMu.Lock()
-				c.initialMenuTimer = time.AfterFunc(2500*time.Millisecond, func() {
-					if ctx.Err() == nil && !c.bot.IsStopped() {
-						ui.PushMainMenuToAdmins(c.bot)
-					}
+			if c.pollingEnabled {
+				c.initialMenuPush.Do(func() {
+					c.menuTimerMu.Lock()
+					c.initialMenuTimer = time.AfterFunc(2500*time.Millisecond, func() {
+						if ctx.Err() == nil && !c.bot.IsStopped() {
+							ui.PushMainMenuToAdmins(c.bot)
+						}
+					})
+					c.menuTimerMu.Unlock()
 				})
-				c.menuTimerMu.Unlock()
-			})
+			}
 		},
 		OnDisconnect: c.bot.OnDisconnect,
 	}
@@ -362,5 +373,9 @@ func (c *Controller) Start(ctx context.Context, cancel context.CancelFunc) {
 		}
 	}()
 
-	go c.bot.Start(ctx)
+	if c.pollingEnabled {
+		go c.bot.Start(ctx)
+	} else {
+		c.log.Info("Telegram getUpdates polling disabled (polling_enabled=false); gRPC control plane active on %s", c.grpcAddr)
+	}
 }
