@@ -4,7 +4,7 @@ go 1.26.12
 
 require (
 	github.com/Bastien-Antigravity/microservice-toolbox v0.0.2-0.20261230171355-72f0c80aac0f
-	github.com/Bastien-Antigravity/universal-logger v0.0.2-0.20261229125856-6675d86c0089
+	github.com/Bastien-Antigravity/universal-logger v0.0.2-0.20261230180715-d3b350ab5d46
 	google.golang.org/grpc v1.81.1
 	google.golang.org/protobuf v1.36.11
 	gopkg.in/telebot.v3 v3.3.8
